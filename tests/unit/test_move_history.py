@@ -436,3 +436,36 @@ class TestSnapshotAndClaims:
             request_id="9" * 32, status=MOVE_STATUS_FAILED,
         )
         assert await cache.count_failed_moves() == 0
+
+    async def test_find_pending_rate_requests_supersede_candidates(self, cache):
+        first = "a" * 32
+        second = "b" * 32
+        await cache.record_file_move(
+            "/media/a.jpg", "/media/a.jpg", "rate", request_id=first,
+            status=MOVE_STATUS_PENDING,
+        )
+        await cache.record_file_move(
+            "/media/a.jpg", "/media/a.jpg", "rate", request_id=second,
+            status=MOVE_STATUS_PENDING,
+        )
+        await cache.record_file_move(
+            "/media/b.jpg", "/media/b.jpg", "rate", request_id="c" * 32,
+            status=MOVE_STATUS_PENDING,
+        )
+        # A settled or completed rate row is not offered for superseding
+        await cache.record_file_move(
+            "/media/a.jpg", "/media/a.jpg", "rate", request_id="d" * 32,
+            status=MOVE_STATUS_PENDING,
+        )
+        await cache.update_move_status(
+            MOVE_STATUS_COMPLETED, request_id="d" * 32, settled=True
+        )
+        # Junk rows for the same path are not rate rows
+        await cache.record_file_move(
+            "/media/a.jpg", "/media/_Junk/a.jpg", "junk", request_id="e" * 32,
+            status=MOVE_STATUS_PENDING,
+        )
+
+        pending = await cache.find_pending_rate_requests("/media/a.jpg")
+
+        assert [row["request_id"] for row in pending] == [first, second]

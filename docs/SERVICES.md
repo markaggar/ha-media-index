@@ -27,11 +27,13 @@ When a Media Index instance is configured with `move_mode: spool`, file operatio
 | `delete_media` | `{file_path, junk_path, status: "success"}` | `{file_path, junk_path, status: "queued", request_id}` |
 | `mark_for_edit` | `{file_path, edit_path, status: "success"}` | `{file_path, edit_path, status: "queued", request_id}` |
 | `restore_edited_files` / `restore_deleted_files` | `{total_pending, restored, failed, results[]}` | same fields plus `queued` and `cancelled` counts; per-item `results[].status` is `"queued"` or `"cancelled"` (plus `"not_found"` etc.) |
+| `mark_favorite` | `{file_path, is_favorite, exif_updated, status: "success"}` | `{file_path, is_favorite, exif_updated: false, exif_update: "queued" \| "unsupported" \| "unavailable" \| "failed", status: "success", request_id?, error?}` |
 
 - `status: "queued"` means the database has been updated and the request is waiting for the NAS helper; completion is asynchronous. Follow the index sensor attributes `pending_moves`, `failed_moves`, `helper_last_seen` and `helper_stale` to monitor progress.
 - If a restore is requested while the original move is still pending, the pending request is cancelled via a cancel marker and the file never leaves its original location; if the helper had already processed it, an inverse restore is queued automatically.
 - Errors (invalid path, unwritable spool, queue full, read-only share in direct mode) still return `{status: "error", error: "..."}`.
 - Direct mode responses are unchanged.
+- `mark_favorite` keeps `status: "success"` in spool mode because the database rating (what the card and index queries read) is applied immediately. The file write is queued for the NAS helper and reported separately: `exif_update: "queued"` (request sent, `request_id` included), `"unsupported"` (file type cannot carry a rating — JPEG only, as in direct mode), `"unavailable"` (the helper's heartbeat does not advertise `rate`, i.e. ExifTool is not installed on the NAS) or `"failed"` (`error` set). The helper sets the EXIF and XMP rating in place with ExifTool and Media Index rescans the file when it reconciles the result; no helper action is needed when `exif_update` is not `"queued"`.
 
 **Setup:** in **Settings → Devices & Services → Media Index → Configure**, set **File move mode** to `spool` and **Spool folder** to a writable path outside the media folder. Multiple instances can share one spool folder on the same NAS; each instance uses its own auto-created subfolder. Configure the helper's `media_roots` map for each instance's `base_folder` — see [`NAS_utils/MEDIA_INDEX_MOVE_AGENT.md`](../NAS_utils/MEDIA_INDEX_MOVE_AGENT.md).
 
@@ -527,6 +529,8 @@ Mark a file as favorite (writes to database and EXIF).
 - `is_favorite` (optional, default: true): Favorite status
 
 **Note:** Provide either `file_path` OR `media_source_uri`
+
+**Spool mode:** returns `status: "success"` with `exif_update: "queued"` (plus `request_id`) when the rating write was queued for the NAS helper, or `"unsupported"`/`"unavailable"`/`"failed"` otherwise — see [Spool Mode (Read-Only Media Shares)](#spool-mode-read-only-media-shares).
 
 **Examples:**
 ```yaml

@@ -109,6 +109,184 @@ def _result(env, request_id, subdir="done"):
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+# ─── rating writes (exiftool) ────────────────────────────────────────────────
+
+_FAKE_EXIFTOOL = """import json, sys
+args = sys.argv[1:]
+VER = "__VERSION__"
+FAIL = __FAIL__
+ZERO = __ZERO__
+if "-ver" in args:
+    print(VER)
+    sys.exit(0)
+if FAIL:
+    sys.stderr.write("exiftool failed")
+    sys.exit(1)
+path = args[args.index("--") + 1] if "--" in args else args[-1]
+sidecar = path + ".rating.json"
+if "-j" in args:
+    try:
+        with open(sidecar) as fh:
+            data = json.load(fh)
+    except OSError:
+        print("[]")
+        sys.exit(0)
+    print(json.dumps([dict({"SourceFile": path}, **data)]))
+    sys.exit(0)
+values = {}
+for arg in args:
+    if arg.startswith("-EXIF:Rating="):
+        values["EXIF:Rating"] = int(arg.split("=", 1)[1])
+    if arg.startswith("-XMP:Rating="):
+        values["XMP:Rating"] = int(arg.split("=", 1)[1])
+if ZERO:
+    values = dict.fromkeys(values, 0)
+with open(sidecar, "w") as fh:
+    json.dump(values, fh)
+"""
+
+
+def _fake_exiftool(tmp_path, version="13.10", fail=False, store_zero=False):
+    """Create an executable fake exiftool that keeps ratings in a sidecar file."""
+    impl = tmp_path / "fake_exiftool_impl.py"
+    impl.write_text(
+        _FAKE_EXIFTOOL.replace("__VERSION__", version)
+        .replace("__FAIL__", repr(bool(fail)))
+        .replace("__ZERO__", repr(bool(store_zero))),
+        encoding="utf-8",
+    )
+    if os.name == "nt":
+        wrapper = tmp_path / "fake_exiftool.cmd"
+        wrapper.write_text(
+            '@echo off\r\n"%s" "%s" %%*\r\n' % (sys.executable, impl), encoding="ascii"
+        )
+    else:
+        wrapper = tmp_path / "fake_exiftool"
+        wrapper.write_text(
+            '#!/bin/sh\nexec "%s" "%s" "$@"\n' % (sys.executable, impl), encoding="ascii"
+        )
+        os.chmod(wrapper, 0o755)
+    return wrapper
+
+
+def _rate_payload(request_id, path, rating):
+    payload = _request_payload(request_id, "rate", path)
+    payload["rating"] = rating
+    return payload
+
+
+class TestRating:
+    def _agent(self, env, exiftool=None):
+        config = dict(env["config"])
+        if exiftool is not None:
+            config["exiftool"] = str(exiftool)
+        return MoveAgent(config)
+
+    def _heartbeat(self, env):
+        path = env["spool"] / "_state" / "heartbeat.json"
+        return json.loads(path.read_text(encoding="utf-8"))
+
+    def test_rate_writes_rating_and_heartbeat_advertises_op(self, env, tmp_path):
+        agent = self._agent(env, _fake_exiftool(tmp_path))
+        _write_media(env["media"] / "shot.jpg", "jpegdata")
+        _enqueue(env, _rate_payload("a" * 32, "shot.jpg", 5))
+
+        stats = agent.run_once()
+
+        assert stats["completed"] == 1
+        result = _result(env, "a" * 32)
+        assert result["op"] == "rate"
+        assert result["status"] == "completed"
+        sidecar = env["media"] / "shot.jpg.rating.json"
+        assert json.loads(sidecar.read_text()) == {"EXIF:Rating": 5, "XMP:Rating": 5}
+        heartbeat = self._heartbeat(env)
+        assert "rate" in heartbeat["ops"]
+        assert heartbeat["exiftool_version"] == "13.10"
+
+    def test_rate_without_exiftool_fails_and_is_not_advertised(self, env, monkeypatch):
+        monkeypatch.setattr(_agent_mod.shutil, "which", lambda name: None)
+        agent = self._agent(env)
+        _write_media(env["media"] / "shot.jpg", "jpegdata")
+        _enqueue(env, _rate_payload("b" * 32, "shot.jpg", 5))
+
+        stats = agent.run_once()
+
+        assert stats["failed"] == 1
+        assert _result(env, "b" * 32, "failed")["error"] == "rating_tool_unavailable"
+        heartbeat = self._heartbeat(env)
+        assert heartbeat["ops"] == ["junk", "edit", "restore"]
+        assert heartbeat["exiftool_version"] is None
+
+    def test_rate_rejects_bad_inputs(self, env, tmp_path):
+        agent = self._agent(env, _fake_exiftool(tmp_path))
+        _write_media(env["media"] / "shot.png", "png")
+        _write_media(env["media"] / "shot.jpg", "jpeg")
+        _enqueue(env, _rate_payload("c" * 32, "shot.png", 5))
+        _enqueue(env, _rate_payload("d" * 32, "shot.jpg", 9))
+        _enqueue(env, _rate_payload("e" * 32, "shot.jpg", True))
+
+        agent.run_once()
+
+        assert _result(env, "c" * 32, "failed")["error"] == "unsupported_rating_type"
+        assert _result(env, "d" * 32, "failed")["error"] == "invalid_rating"
+        assert _result(env, "e" * 32, "failed")["error"] == "invalid_rating"
+
+    def test_rate_rejects_file_in_quarantine(self, env, tmp_path):
+        agent = self._agent(env, _fake_exiftool(tmp_path))
+        _write_media(env["media"] / "_Junk" / "shot.jpg", "jpeg")
+        _enqueue(env, _rate_payload("f" * 32, "_Junk/shot.jpg", 5))
+
+        agent.run_once()
+
+        assert _result(env, "f" * 32, "failed")["error"] == "already_quarantined"
+
+    def test_tool_failure_reports_rating_write_failed(self, env, tmp_path):
+        agent = self._agent(env, _fake_exiftool(tmp_path, fail=True))
+        _write_media(env["media"] / "shot.jpg", "jpeg")
+        _enqueue(env, _rate_payload("1" * 32, "shot.jpg", 5))
+
+        agent.run_once()
+
+        assert _result(env, "1" * 32, "failed")["error"] == "rating_write_failed"
+
+    def test_readback_mismatch_reports_verify_failure(self, env, tmp_path):
+        agent = self._agent(env, _fake_exiftool(tmp_path, store_zero=True))
+        _write_media(env["media"] / "shot.jpg", "jpeg")
+        _enqueue(env, _rate_payload("2" * 32, "shot.jpg", 5))
+
+        agent.run_once()
+
+        assert _result(env, "2" * 32, "failed")["error"] == "rating_verify_failed"
+
+    def test_cancelled_rate_is_not_written(self, env, tmp_path):
+        agent = self._agent(env, _fake_exiftool(tmp_path))
+        _write_media(env["media"] / "shot.jpg", "jpeg")
+        _enqueue(env, _rate_payload("3" * 32, "shot.jpg", 5))
+        cancelled = env["instance_dir"] / "cancelled"
+        cancelled.mkdir(parents=True, exist_ok=True)
+        (cancelled / ("3" * 32 + ".cancel")).write_text("now")
+
+        stats = agent.run_once()
+
+        assert stats["cancelled"] == 1
+        assert _result(env, "3" * 32)["status"] == "cancelled"
+        assert not (env["media"] / "shot.jpg.rating.json").exists()
+
+    def test_rate_is_applied_before_a_move_of_the_same_file(self, env, tmp_path):
+        agent = self._agent(env, _fake_exiftool(tmp_path))
+        _write_media(env["media"] / "shot.jpg", "jpeg")
+        # The junk id sorts before the rate id, so only op ordering rates first
+        _enqueue(env, _request_payload("0" * 32, "junk", "shot.jpg"))
+        _enqueue(env, _rate_payload("f" * 32, "shot.jpg", 5))
+
+        stats = agent.run_once()
+
+        assert stats["completed"] == 2
+        assert stats["failed"] == 0
+        assert _result(env, "f" * 32)["status"] == "completed"
+        assert (env["media"] / "_Junk" / "shot.jpg").exists()
+
+
 # ─── CLI ─────────────────────────────────────────────────────────────────────
 
 
@@ -146,6 +324,28 @@ class TestLoadConfig:
         loaded = load_config(str(cfg))
         assert loaded["allowed_extensions"] == [".jpg", ".png"]
         assert loaded["retention_days"] == 10.0
+
+    def test_exiftool_and_rating_config(self, tmp_path):
+        cfg = tmp_path / "c.json"
+        cfg.write_text(json.dumps({
+            "spool_root": str(tmp_path / "spool"),
+            "media_roots": {"/media/x": "/volume1/x"},
+            "exiftool": "/volume1/photo/scripts/exiftool/exiftool",
+            "rating_extensions": ["JPG"],
+        }))
+        loaded = load_config(str(cfg))
+        assert loaded["exiftool"] == "/volume1/photo/scripts/exiftool/exiftool"
+        assert loaded["rating_extensions"] == [".jpg"]
+
+    def test_blank_exiftool_raises(self, tmp_path):
+        cfg = tmp_path / "c.json"
+        cfg.write_text(json.dumps({
+            "spool_root": str(tmp_path / "spool"),
+            "media_roots": {"/media/x": "/volume1/x"},
+            "exiftool": "   ",
+        }))
+        with pytest.raises(ValueError):
+            load_config(str(cfg))
 
 
 # ─── happy paths ─────────────────────────────────────────────────────────────

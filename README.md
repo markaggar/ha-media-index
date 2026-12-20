@@ -130,9 +130,9 @@ Backfills GPS coordinates into photos and videos that lack them by matching time
 
 ### `media_index_move_agent.py`
 
-NAS-side helper for **Spool Mode** (read-only media shares). It watches one shared spool folder per NAS, validates queued move requests from one or more Media Index instances, performs the actual `_Junk` / `_Edit` / restore moves under a NAS account, and writes results back for Home Assistant to reconcile.
+NAS-side helper for **Spool Mode** (read-only media shares). It watches one shared spool folder per NAS, validates queued requests from one or more Media Index instances, performs the actual `_Junk` / `_Edit` / restore moves (and in-place JPEG rating writes for favourites when ExifTool is installed) under a NAS account, and writes results back for Home Assistant to reconcile.
 - Python 3.8+ standard library only; one helper serves every Media Index instance sharing the spool
-- Strict request validation (relative paths, symlinks, extensions, mapped media roots); only ever moves files between their original location and `_Junk`/`_Edit`
+- Strict request validation (relative paths, symlinks, extensions, mapped media roots); only ever moves files between their original location and `_Junk`/`_Edit`, or sets a rating tag on a JPEG
 - Runs from the NAS task scheduler (`--once` on a schedule, or boot-up `--loop --sleep 5`)
 - See [`NAS_utils/MEDIA_INDEX_MOVE_AGENT.md`](NAS_utils/MEDIA_INDEX_MOVE_AGENT.md) for permissions, configuration, scheduler setup and troubleshooting
 
@@ -285,6 +285,7 @@ By default (`move_mode: direct`) Media Index moves files itself with `shutil.mov
 1. `delete_media` / `mark_for_edit` / `restore_*` still update the database immediately, but instead of moving the file, Media Index writes a small JSON request into the spool folder and returns `status: queued` (with a `request_id`).
 2. The NAS helper (`NAS_utils/media_index_move_agent.py`) picks up the request, validates it, moves the file (into `_Junk`, into `_Edit`, or back to its original path) and writes a result file.
 3. Media Index reconciles the result: the move is recorded as `completed` / `failed`, restores are rescanned, and failures or timeouts bring the file back into the index.
+4. `mark_favorite` updates the database immediately and, when the helper advertises rating support (ExifTool installed on the NAS), also queues an in-place JPEG rating write so the favourite is stored in the file itself. The service response reports `exif_update` (`queued`, `unsupported`, `unavailable`, `failed`); without ExifTool the favourite is database-only, as it already is for non-JPEG files in direct mode.
 
 **Configuration** — in **Settings → Devices & Services → Media Index → Configure**:
 - **File move mode** (`move_mode`): `direct` (default) or `spool`
@@ -296,7 +297,7 @@ The helper is a separate install on the NAS and needs a `media_roots` map from e
 **Notes**
 - Direct mode is unchanged for existing users. If direct mode hits a read-only share, the service returns an error with a hint to configure spool mode — it does not silently fall back.
 - In spool mode, moves complete asynchronously (latency depends on how often the helper runs). Files with a pending move are excluded from scans and watcher events until the result is reconciled.
-- In spool mode `delete_media`/`mark_for_edit` return `status: "queued"` and restore services add `queued`/`cancelled` counts and per-item statuses — see [SERVICES.md](docs/SERVICES.md#spool-mode-read-only-media-shares).
+- In spool mode `delete_media`/`mark_for_edit` return `status: "queued"`, restore services add `queued`/`cancelled` counts and per-item statuses, and `mark_favorite` keeps `status: "success"` with `exif_update` describing the queued file write — see [SERVICES.md](docs/SERVICES.md#spool-mode-read-only-media-shares).
 - The spool-mode sensor attributes (`spool_folder`, `spool_instance`, `pending_moves`, `failed_moves`, `helper_last_seen`, `helper_stale`) make helper health and queue state easy to monitor.
 
 ### Reconfiguration

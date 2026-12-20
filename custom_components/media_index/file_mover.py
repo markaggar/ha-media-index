@@ -54,6 +54,8 @@ class MoveOp(str, Enum):
     JUNK = "junk"
     EDIT = "edit"
     RESTORE = "restore"
+    # In-place rating write (favourite); carries MoveRequest.rating
+    RATE = "rate"
 
 
 @dataclass(frozen=True)
@@ -62,12 +64,14 @@ class MoveRequest:
 
     Paths are absolute paths as seen by Home Assistant. For RESTORE,
     destination_path is the original location the quarantined file returns to.
+    For RATE, rating is the star value (0 = not favourite, 5 = favourite).
     """
 
     op: MoveOp
     source_path: str
     destination_path: str | None = None
     request_id: str | None = None
+    rating: int | None = None
 
 
 @dataclass
@@ -360,6 +364,18 @@ class SpoolMover(FileMover):
                         request_id=request_id,
                     )
                 rel_target = self._to_relative(request.destination_path)
+            elif request.op is MoveOp.RATE:
+                if (
+                    isinstance(request.rating, bool)
+                    or not isinstance(request.rating, int)
+                    or not 0 <= request.rating <= 5
+                ):
+                    return MoveResult(
+                        STATUS_FAILED,
+                        request.source_path,
+                        error="rating must be an integer 0-5",
+                        request_id=request_id,
+                    )
             elif request.op not in (MoveOp.JUNK, MoveOp.EDIT):
                 return MoveResult(
                     STATUS_FAILED,
@@ -394,6 +410,8 @@ class SpoolMover(FileMover):
             "requested_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "source": "ha-media-index",
         }
+        if request.op is MoveOp.RATE:
+            payload["rating"] = request.rating
 
         # Admission is serialised so the cap is enforced atomically across
         # concurrent service calls; the caller's own row (already recorded with
@@ -441,6 +459,26 @@ class SpoolMover(FileMover):
         except Exception as e:  # noqa: BLE001
             _LOGGER.warning("Failed to write cancel marker for %s: %s", request_id, e)
             return False
+
+    def _read_helper_capabilities(self) -> list:
+        """Return the ops the helper advertises in its heartbeat ([] when unknown)."""
+        path = Path(self._spool_root) / SPOOL_STATE_DIR / SPOOL_HEARTBEAT_FILE
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+        except (OSError, ValueError):
+            return []
+        ops = data.get("ops") if isinstance(data, dict) else None
+        return ops if isinstance(ops, list) else []
+
+    async def supports_op(self, op: MoveOp) -> bool:
+        """True when the running NAS helper advertises support for this op.
+
+        Older helpers omit the heartbeat ``ops`` list, so an op that needs a
+        newer helper (RATE needs ExifTool) is only queued once advertised.
+        """
+        ops = await self._hass.async_add_executor_job(self._read_helper_capabilities)
+        return op.value in ops
 
     def _check_preconditions(self, request: MoveRequest) -> MoveResult | None:
         """Perform read-only checks; returns a non-None result when the move cannot queue."""

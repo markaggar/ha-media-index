@@ -83,6 +83,52 @@ def _inbox_files(spool):
 # â”€â”€â”€ enqueue â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 
+class TestRatingRequests:
+    async def test_rate_payload_carries_rating(self, env, mover):
+        base, spool = env
+        src = _write(base / "img.jpg")
+        result = await mover.move(
+            MoveRequest(op=MoveOp.RATE, source_path=str(src), request_id="a" * 32, rating=5)
+        )
+        assert result.status == STATUS_QUEUED
+        payload = json.loads((spool / INSTANCE / "inbox" / ("a" * 32 + ".json")).read_text())
+        assert payload["op"] == "rate"
+        assert payload["rating"] == 5
+        assert payload["path"] == "img.jpg"
+        assert payload["restore_target"] is None
+
+    async def test_invalid_rating_fails_without_writing_request(self, env, mover):
+        base, spool = env
+        src = _write(base / "img.jpg")
+        for bad in (None, 6, -1, True, "5"):
+            result = await mover.move(
+                MoveRequest(op=MoveOp.RATE, source_path=str(src), rating=bad)
+            )
+            assert result.status == STATUS_FAILED
+        assert _inbox_files(spool) == []
+
+    async def test_missing_source_fails_without_writing_request(self, env, mover):
+        base, spool = env
+        result = await mover.move(
+            MoveRequest(op=MoveOp.RATE, source_path=str(base / "gone.jpg"), rating=5)
+        )
+        assert result.status == STATUS_FAILED
+        assert _inbox_files(spool) == []
+
+    async def test_supports_op_reads_helper_heartbeat(self, env, mover):
+        _, spool = env
+        state = spool / "_state"
+        state.mkdir()
+        assert await mover.supports_op(MoveOp.RATE) is False
+        (state / "heartbeat.json").write_text(json.dumps({"helper_version": "1.0.0"}))
+        assert await mover.supports_op(MoveOp.RATE) is False
+        (state / "heartbeat.json").write_text(
+            json.dumps({"ops": ["junk", "edit", "restore", "rate"]})
+        )
+        assert await mover.supports_op(MoveOp.RATE) is True
+        assert await mover.supports_op(MoveOp.JUNK) is True
+
+
 class TestEnqueue:
     async def test_junk_returns_queued_and_writes_request(self, env, mover):
         base, spool = env

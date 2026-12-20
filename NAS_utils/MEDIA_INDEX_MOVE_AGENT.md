@@ -1,15 +1,17 @@
 # Media Index Move Agent (NAS helper)
 
-`media_index_move_agent.py` executes queued file moves requested by Home Assistant's
-Media Index integration when `move_mode` is set to **spool**. Home Assistant is given
-**read-only** access to the media share plus write access to a small spool share; this
-helper runs on the NAS under an account that can write the media share, validates each
-request, performs the move (never a permanent delete — only into `_Junk` / `_Edit` and
-back), and writes a result file that Home Assistant reconciles.
+`media_index_move_agent.py` executes queued file operations requested by Home Assistant's
+Media Index integration when `move_mode` is set to **spool**: moves to `_Junk` / `_Edit`,
+restores back, and in-place rating writes (favourites) when ExifTool is available. Home
+Assistant is given **read-only** access to the media share plus write access to a small
+spool share; this helper runs on the NAS under an account that can write the media share,
+validates each request, performs the operation (never a permanent delete — only into
+`_Junk` / `_Edit` and back), and writes a result file that Home Assistant reconciles.
 
 - Python 3.8+ standard library only (Synology DSM ships `python3`)
 - One helper serves every Media Index instance sharing the same spool root
-- No network access, no shell commands, no arbitrary destinations
+- No network access, no shell, no arbitrary destinations; ExifTool is optional and is the
+  only external program the helper ever runs (for the `rate` op)
 
 See `dev-docs/SPOOLED_FILE_OPERATIONS.md` in the integration repository for the full
 protocol and security model.
@@ -19,7 +21,7 @@ protocol and security model.
 | Account | Media share(s) | Spool share | Script/config |
 |---|---|---|---|
 | Home Assistant (e.g. SMB user `hassio`) | **read-only** | read/write | none |
-| Helper user (e.g. `aggarmedia`) | read/write | read/write | read (config not writable by HA) |
+| Helper user (e.g. `aggarmedia`) | read/write (also write on JPEG files and their folders for rating writes) | read/write | read (config not writable by HA) |
 
 Keep the helper script and its config **outside** the spool share so Home Assistant
 cannot alter them (in this deployment: `/volume1/photo/scripts/`).
@@ -61,7 +63,8 @@ by default; pass `--config PATH` to use another file.
     "/media/photo/OneDrive": "/volume1/photo/OneDrive"
   },
   "retention_days": 30,
-  "log_file": "/volume1/photo/scripts/media_index_move_agent.log"
+  "log_file": "/volume1/photo/scripts/media_index_move_agent.log",
+  "exiftool": "/volume1/photo/scripts/exiftool/exiftool"
 }
 ```
 
@@ -74,6 +77,9 @@ by default; pass `--config PATH` to use another file.
 | `log_file` | no | Log file path (also logs to stderr). |
 | `poll_interval` | no | Default sleep for `--loop` (default 5 seconds). |
 | `state_dir` | no | Private helper state directory for recovery journals (default: `media_index_move_agent_state` next to the config file). It must be **outside** the spool share so Home Assistant cannot write to it; in this deployment `/volume1/photo/scripts/media_index_move_agent_state`. |
+| `exiftool` | no | Path to the ExifTool executable used for rating writes (favourites). Optional: when omitted, `exiftool` is looked up on `PATH`. Without a working ExifTool the helper still does moves and restores, advertises `ops` without `rate`, and rejects `rate` requests with `rating_tool_unavailable`. |
+| `rating_extensions` | no | Extensions that may receive a rating write (default `[".jpg", ".jpeg"]`, mirroring direct mode's JPEG-only `write_rating`). |
+| `exiftool_timeout` | no | Seconds before an ExifTool invocation is abandoned (default 60). |
 
 To find the NAS path of a media share, open a shell on the NAS and look under
 `/volume1`; the HA `base_folder` of each Media Index entry is shown on its sensor as
@@ -121,11 +127,11 @@ crash-restart cadence; latency equals the schedule interval).
 After installing, start it once manually (`--once`) to confirm there are no
 permission/config errors, then enable the task.
 
-## How a move is performed
+## How requests are processed
 
-1. Scans every `<spool_root>/<instance>/{processing,inbox}` for `<32-hex>.json` requests (ignores dotfiles, journals and foreign names).
-2. Validates the request: `version` must be `2`, `request_id` must be 32 hex chars and match the filename, `instance` must match the folder, `op` ∈ `junk|edit|restore`, `media_root` must be in `media_roots`, `path` (and `restore_target`) must be safe relative POSIX paths.
-3. Resolves the source inside the mapped NAS media root, rejects symlinks, non-regular files, paths escaping the root, disallowed extensions, and sources already inside `_Junk`/`_Edit` (for junk/edit).
+1. Scans every `<spool_root>/<instance>/{processing,inbox}` for `<32-hex>.json` requests (ignores dotfiles, journals and foreign names). Inbox `rate` requests are handled first in a pass, before inbox moves, so a rating queued just before a delete/edit lands in the file before it moves.
+2. Validates the request: `version` must be `2`, `request_id` must be 32 hex chars and match the filename, `instance` must match the folder, `op` ∈ `junk|edit|restore|rate`, `media_root` must be in `media_roots`, `path` (and `restore_target`) must be safe relative POSIX paths.
+3. Resolves the source inside the mapped NAS media root, rejects symlinks, non-regular files, paths escaping the root, disallowed extensions, and sources already inside `_Junk`/`_Edit` (for junk/edit/rate).
 4. Honours `cancelled/<id>.cancel` (returns `status: "cancelled"` without touching the file).
 5. Writes a journal (`<state_dir>/<instance>/<id>.journal`, state `executing`, chosen destination — file and directory fsynced) before moving, then moves with `os.replace` (atomic same-volume; cross-volume fallback copies to an exclusive temp file, fsync, `os.replace` onto the destination, then unlink — an existing `_Edit` destination is only ever replaced atomically, never deleted by a failed copy). The source and destination directories are fsynced before completion is recorded:
    - `junk`: to `<root>/_Junk/<name>` (collision → `_1`, `_2`, …; never overwrites)
@@ -133,7 +139,38 @@ permission/config errors, then enable the task.
    - `restore`: from `_Junk`/`_Edit` back to `restore_target` (parent dirs created; destination must not exist)
 6. Marks the journal `moved`, writes the result atomically into `<instance>/done/` (`completed`/`cancelled`) or `<instance>/failed/` with an error code (`not_found`, `dest_exists`, `path_outside_root`, `symlink_rejected`, `unsupported_media_root`, `unsupported_version`, `instance_mismatch`, `invalid_path`, `already_quarantined`, `unsupported_extension`, `move_failed`, …), and only then removes the request and journal. Results are published world-readable (`0644`) so a separate Home Assistant account can read them; journals stay `0600`.
 7. If a run is interrupted after the move but before the result is published, the next pass replays the outcome from the journal (state `moved` → `completed`; state `executing` → re-validate the paths, check source/destination, and only unlink the source when the destination is verifiably this source's published copy — same inode, or same size+mtime). A request whose result could not be written is kept for retry.
-8. Updates `_state/heartbeat.json`; requests left in `processing/` by an interrupted run are recovered on the next pass.
+8. Updates `_state/heartbeat.json` (including `ops` and `exiftool_version`); requests left in `processing/` by an interrupted run are recovered on the next pass.
+
+### Rating writes (`rate`)
+
+Favourites are stored in the database immediately by Home Assistant; the file's rating tag is written by the helper so the favourite survives a re-index.
+
+- Request fields: `op: "rate"`, `path` (media-relative JPEG), `rating` (`0` = not favourite, `5` = favourite); integer 0–5 accepted.
+- Implemented with ExifTool: `exiftool -overwrite_original_in_place -charset filename=UTF8 -EXIF:Rating=<n> -XMP:Rating=<n> -- <file>`. `-overwrite_original_in_place` rewrites the file in place, so its inode, ownership and permissions are preserved (same effect as direct mode's piexif insert). The file and its folder must be writable by the helper user.
+- Both EXIF and XMP ratings are written: the integration reads `EXIF:Rating` first and falls back to `XMP:Rating`, so leaving a stale XMP rating would make an unfavourite read back as a favourite.
+- After writing, the helper reads the tags back (`exiftool -j -G0 -EXIF:Rating -XMP:Rating`) and only reports `completed` when both equal the requested value.
+- No journal is written: a rating write moves nothing and repeating it is idempotent.
+- Failure codes: `invalid_rating`, `unsupported_rating_type` (extension not in `rating_extensions`), `not_found`, `already_quarantined`, `rating_tool_unavailable` (no ExifTool), `rating_tool_timeout`, `rating_write_failed`, `rating_verify_failed`.
+- The heartbeat advertises `"ops": ["junk", "edit", "restore", "rate"]` (and `exiftool_version`) only when ExifTool is usable; Media Index queues no `rate` requests against a helper that does not list it.
+
+### Installing ExifTool on Synology
+
+ExifTool is a single Perl script plus a `lib/Image/ExifTool` tree; DSM already ships Perl (`/usr/bin/perl`), and no root install is needed if it lives next to the helper scripts:
+
+```sh
+cd /volume1/photo/scripts
+ver=$(curl -fsSL https://exiftool.org/ver.txt)
+curl -fsSL -o exiftool.tar.gz \
+  "https://sourceforge.net/projects/exiftool/files/Image-ExifTool-$ver.tar.gz/download"
+tar xzf exiftool.tar.gz
+mv "Image-ExifTool-$ver" exiftool && rm exiftool.tar.gz
+chmod +x exiftool/exiftool
+./exiftool/exiftool -ver
+```
+
+`exiftool.org` links every release through SourceForge, so the tarball comes from the SourceForge mirror; install it on a volume that is **not** mounted `noexec` (`/volume1`, not `/tmp`).
+
+Then point the helper config at it: `"exiftool": "/volume1/photo/scripts/exiftool/exiftool"` (or leave `exiftool` out and add the folder to the task's `PATH`). The next helper pass logs the version and lists `rate` in the heartbeat; Home Assistant then starts queuing favourite writes.
 
 ### Spool confinement
 
@@ -151,7 +188,8 @@ HA-writable spool share in `state_dir`; a journal planted in `processing/` is ig
 
 - On the Media Index sensor (spool mode): `move_mode`, `spool_folder`, `spool_instance`, `pending_moves`, `failed_moves`, `helper_last_seen`, `helper_stale`.
 - `helper_stale` becomes `true` when `_state/heartbeat.json` has not been updated for 5 minutes (helper not running / crashed / wrong `spool_root`).
-- Integration logs show reconciliation results (`Spool move completed`, `Spool restore completed`, failures).
+- `_state/heartbeat.json` also lists `ops` (e.g. `["junk","edit","restore","rate"]`) and `exiftool_version`; `rate` only appears when ExifTool was found.
+- Integration logs show reconciliation results (`Spool move completed`, `Spool restore completed`, `Spool rating write completed`, failures).
 
 ## Troubleshooting
 
@@ -163,3 +201,6 @@ HA-writable spool share in `state_dir`; a journal planted in `processing/` is ig
 | `Another ... run holds the lock` | A previous pass is still running (slow NAS or long retention prune); overlapping scheduled runs are skipped safely. |
 | Request rejected with `invalid_request_id` / `unsupported_version` | Helper version out of date with the integration — redeploy `media_index_move_agent.py`. |
 | `dest_exists` on restore | The original file was recreated (or a new file took its place) before the restore ran; resolve manually. |
+| Favourite not persisted to the file — `mark_favorite` returns `exif_update: "unavailable"` | The helper's heartbeat has no `rate` in `ops`: ExifTool is missing or `exiftool` in the config does not point at an executable file. Run `<exiftool> -ver` as the helper user, fix the config and wait for the next pass. |
+| `rating_write_failed` in `failed/` | The helper user cannot write the JPEG file or its folder (ExifTool creates a sibling temp file), or the file's EXIF block is corrupt enough that ExifTool refuses to rewrite it (ExifTool exits 1, e.g. `Error reading OtherImageStart data in IFD0`). The favourite is still recorded in the database; nothing else is affected. |
+| `unsupported_rating_type` in `failed/` | Only `rating_extensions` (default `.jpg`, `.jpeg`) can be rated, matching direct mode. |

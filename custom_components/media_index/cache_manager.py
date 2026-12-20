@@ -3012,6 +3012,28 @@ class CacheManager:
             "status": row[6],
         }
 
+    async def find_pending_rate_requests(self, original_path: str) -> list[dict]:
+        """Return unsettled 'rate' requests for a path (to supersede with a new rating)."""
+        async with self._db.execute(
+            """SELECT id, original_path, request_id, status
+               FROM move_history
+               WHERE original_path = ? AND move_reason = 'rate'
+                 AND request_id IS NOT NULL AND status = 'pending'
+                 AND COALESCE(settled, 0) = 0
+               ORDER BY id""",
+            (original_path,),
+        ) as cursor:
+            rows = await cursor.fetchall()
+        return [
+            {
+                "id": row[0],
+                "original_path": row[1],
+                "request_id": row[2],
+                "status": row[3],
+            }
+            for row in rows
+        ]
+
     async def get_stale_pending_moves(self, cutoff_ts: int) -> list:
         """Return stale rows that are still awaiting a helper result.
 

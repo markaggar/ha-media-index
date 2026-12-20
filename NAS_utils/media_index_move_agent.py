@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Media Index move agent (NAS-side helper).
 
-Executes queued file moves requested by Home Assistant's Media Index
-integration (move_mode = "spool"). Home Assistant only needs read access to the
-media shares and write access to one shared spool share; this helper runs under
-a NAS account with write access to the media and performs the actual moves.
+Executes queued file operations requested by Home Assistant's Media Index
+integration (move_mode = "spool"): moves to _Junk/_Edit, restores, and in-place
+rating writes (favourites) when ExifTool is available. Home Assistant only needs
+read access to the media shares and write access to one shared spool share; this
+helper runs under a NAS account with write access to the media and performs the
+actual operations.
 
 Spool layout (one root per NAS, one subfolder per Media Index instance):
 
@@ -21,6 +23,10 @@ removed after its result is durably published, and the journal written before a
 move lets an interrupted run replay the real outcome. Journals live in
 ``state_dir`` (outside the Home Assistant-writable spool share).
 
+Rating writes ("rate" op) are done with ExifTool (``exiftool`` config entry, or
+on PATH) and advertised in the heartbeat's ``ops`` list; without ExifTool those
+requests fail with ``rating_tool_unavailable``.
+
 Python 3.8+ standard library only. See MEDIA_INDEX_MOVE_AGENT.md for setup.
 """
 import argparse
@@ -33,12 +39,18 @@ import re
 import shutil
 import socket
 import stat
+import subprocess
 import sys
 import time
 from datetime import datetime, timezone
 
 HELPER_VERSION = "1.0.0"
 REQUEST_VERSION = 2
+
+MOVE_OPS = ("junk", "edit", "restore")
+RATE_OP = "rate"
+DEFAULT_RATING_EXTENSIONS = [".jpg", ".jpeg"]
+DEFAULT_EXIFTOOL_TIMEOUT = 60.0
 
 INBOX = "inbox"
 PROCESSING = "processing"
@@ -122,6 +134,25 @@ def load_config(path):
         raise ValueError("allowed_extensions must be a list of strings")
     allowed = [e.lower() if e.startswith(".") else "." + e.lower() for e in allowed]
 
+    exiftool = raw.get("exiftool")
+    if exiftool is not None and (not isinstance(exiftool, str) or not exiftool.strip()):
+        raise ValueError("exiftool must be a non-empty string path")
+
+    rating_extensions = raw.get("rating_extensions", DEFAULT_RATING_EXTENSIONS)
+    if rating_extensions is None:
+        rating_extensions = DEFAULT_RATING_EXTENSIONS
+    if not isinstance(rating_extensions, list) or not all(
+        isinstance(e, str) for e in rating_extensions
+    ):
+        raise ValueError("rating_extensions must be a list of strings")
+    rating_extensions = [
+        e.lower() if e.startswith(".") else "." + e.lower() for e in rating_extensions
+    ]
+
+    exiftool_timeout = raw.get("exiftool_timeout", DEFAULT_EXIFTOOL_TIMEOUT)
+    if not isinstance(exiftool_timeout, (int, float)) or exiftool_timeout <= 0:
+        raise ValueError("exiftool_timeout must be a positive number")
+
     retention_days = raw.get("retention_days", 30)
     if not isinstance(retention_days, (int, float)) or retention_days < 0:
         raise ValueError("retention_days must be a non-negative number")
@@ -148,6 +179,9 @@ def load_config(path):
         "log_file": log_file or None,
         "poll_interval": float(raw.get("poll_interval", 5)),
         "state_dir": state_dir,
+        "exiftool": exiftool or None,
+        "rating_extensions": rating_extensions,
+        "exiftool_timeout": float(exiftool_timeout),
     }
 
 
@@ -411,7 +445,72 @@ class MoveAgent:
                 os.path.dirname(os.path.abspath(__file__)), DEFAULT_STATE_DIR_NAME
             )
         )
+        self.exiftool = config.get("exiftool") or None
+        self.rating_extensions = set(
+            config.get("rating_extensions", DEFAULT_RATING_EXTENSIONS)
+        )
+        self.exiftool_timeout = float(
+            config.get("exiftool_timeout", DEFAULT_EXIFTOOL_TIMEOUT)
+        )
+        self.exiftool_version = None
         self._started_at = utc_now()
+
+    # ─── capabilities ────────────────────────────────────────────────────────
+
+    def _exiftool_path(self):
+        path = self.exiftool or shutil.which("exiftool")
+        if not path:
+            raise RequestError(
+                "rating_tool_unavailable", "exiftool not configured and not on PATH"
+            )
+        if not os.path.isfile(path) or not os.access(path, os.X_OK):
+            raise RequestError(
+                "rating_tool_unavailable", "exiftool is not an executable file: %s" % path
+            )
+        return path
+
+    def _run_exiftool(self, args, timeout=None):
+        """Run ExifTool and return (returncode, stdout, stderr)."""
+        limit = self.exiftool_timeout if timeout is None else timeout
+        try:
+            proc = subprocess.run(
+                [self._exiftool_path()] + list(args),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=limit,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            raise RequestError("rating_tool_timeout", "exiftool timed out after %ss" % limit)
+        except OSError as err:
+            raise RequestError("rating_tool_unavailable", str(err))
+        return (
+            proc.returncode,
+            proc.stdout.decode("utf-8", "replace"),
+            proc.stderr.decode("utf-8", "replace"),
+        )
+
+    def _detect_exiftool_version(self):
+        try:
+            rc, out, err = self._run_exiftool(["-ver"], timeout=30)
+        except RequestError as err:
+            LOG.info("Rating writes disabled: %s", err.message)
+            return None
+        if rc != 0:
+            LOG.warning("exiftool -ver failed (exit %s): %s", rc, (err or out).strip()[:200])
+            return None
+        lines = out.strip().splitlines()
+        return lines[0].strip() if lines and lines[0].strip() else None
+
+    def _refresh_capabilities(self):
+        """Re-detect ExifTool once per pass so a later install is picked up."""
+        self.exiftool_version = self._detect_exiftool_version()
+
+    def supported_ops(self):
+        ops = list(MOVE_OPS)
+        if self.exiftool_version:
+            ops.append(RATE_OP)
+        return ops
 
     # ─── pass orchestration ──────────────────────────────────────────────────
 
@@ -423,6 +522,7 @@ class MoveAgent:
             "cancelled": 0,
             "pruned": 0,
         }
+        self._refresh_capabilities()
         try:
             root = SafeDir.open(self.spool_root)
         except OSError as err:
@@ -501,6 +601,7 @@ class MoveAgent:
                 )
                 return
             # Recover any request left in processing by an interrupted run, then inbox.
+            queue = []
             for subdir in (PROCESSING, INBOX):
                 src_dir = dirs[subdir]
                 try:
@@ -514,32 +615,48 @@ class MoveAgent:
                     if not HEX_ID_RE.match(request_id):
                         LOG.debug("Ignoring %s/%s: not a request id", instance, entry)
                         continue
-                    if subdir == INBOX:
-                        try:
-                            src_dir.rename(entry, dirs[PROCESSING])
-                        except OSError as err:
-                            LOG.debug("Could not claim %s/%s: %s", subdir, entry, err)
-                            continue
-                    stats["processed"] += 1
+                    queue.append((subdir, entry, request_id))
+            # Inbox rating writes run before inbox moves: a rating queued just before
+            # a junk/edit of the same file must land in the file before it moves.
+            processing_queue = [item for item in queue if item[0] == PROCESSING]
+            inbox_queue = [item for item in queue if item[0] == INBOX]
+            rate_queue = [
+                item
+                for item in inbox_queue
+                if self._peek_op(dirs[INBOX], item[1]) == RATE_OP
+            ]
+            rate_entries = {item[1] for item in rate_queue}
+            queued = processing_queue + rate_queue + [
+                item for item in inbox_queue if item[1] not in rate_entries
+            ]
+            for subdir, entry, request_id in queued:
+                src_dir = dirs[subdir]
+                if subdir == INBOX:
                     try:
-                        published = self._handle_request(
-                            instance, dirs, journal_dir, request_id, stats
+                        src_dir.rename(entry, dirs[PROCESSING])
+                    except OSError as err:
+                        LOG.debug("Could not claim %s/%s: %s", subdir, entry, err)
+                        continue
+                stats["processed"] += 1
+                try:
+                    published = self._handle_request(
+                        instance, dirs, journal_dir, request_id, stats
+                    )
+                except Exception as err:  # noqa: BLE001 - never let one request kill the pass
+                    LOG.exception(
+                        "Unexpected error processing %s/%s: %s", instance, entry, err
+                    )
+                    if self._has_journal(journal_dir, request_id):
+                        # The move may already have happened; keep the request and
+                        # journal so the next pass can recover the real outcome.
+                        published = False
+                    else:
+                        published = self._publish(
+                            dirs, request_id, FAILED, instance, None, "failed",
+                            error="helper_error",
                         )
-                    except Exception as err:  # noqa: BLE001 - never let one request kill the pass
-                        LOG.exception(
-                            "Unexpected error processing %s/%s: %s", instance, entry, err
-                        )
-                        if self._has_journal(journal_dir, request_id):
-                            # The move may already have happened; keep the request and
-                            # journal so the next pass can recover the real outcome.
-                            published = False
-                        else:
-                            published = self._publish(
-                                dirs, request_id, FAILED, instance, None, "failed",
-                                error="helper_error",
-                            )
-                    if published:
-                        self._discard_request(dirs[PROCESSING], journal_dir, request_id)
+                if published:
+                    self._discard_request(dirs[PROCESSING], journal_dir, request_id)
             self._prune_orphan_journals(dirs[PROCESSING], journal_dir)
         finally:
             if journal_dir is not None:
@@ -628,6 +745,15 @@ class MoveAgent:
             raise RequestError("invalid_request", "request must be a JSON object")
         return request
 
+    def _peek_op(self, directory, entry):
+        """Read a request's op without claiming it (None when unreadable)."""
+        try:
+            with directory.open_regular(entry) as handle:
+                data = json.loads(handle.read().decode("utf-8"))
+        except (OSError, ValueError):
+            return None
+        return data.get("op") if isinstance(data, dict) else None
+
     def _read_journal(self, journal_dir, request_id):
         try:
             with journal_dir.open_regular(request_id + JOURNAL_SUFFIX) as handle:
@@ -660,7 +786,7 @@ class MoveAgent:
             if req_instance is not None and req_instance != instance:
                 raise RequestError("instance_mismatch", "instance field does not match spool folder")
             op = request.get("op")
-            if op not in ("junk", "edit", "restore"):
+            if op not in MOVE_OPS and op != RATE_OP:
                 raise RequestError("unsupported_op", "unsupported op: %r" % (op,))
 
             media_root = request.get("media_root")
@@ -672,6 +798,9 @@ class MoveAgent:
             nas_root = self.media_roots[media_root]
             if not os.path.isdir(nas_root):
                 raise RequestError("media_root_unavailable", nas_root)
+
+            if op == RATE_OP:
+                return self._handle_rate_request(instance, dirs, request_id, request, stats)
 
             # The journal written before a move lets an interrupted run replay the
             # real outcome instead of losing it.
@@ -745,6 +874,117 @@ class MoveAgent:
             if published:
                 stats["failed"] += 1
             return published
+
+    def _handle_rate_request(self, instance, dirs, request_id, request, stats):
+        """Apply an in-place EXIF/XMP rating and publish the outcome.
+
+        Rate requests never move files and are idempotent, so no journal is
+        written: an interrupted run simply repeats the same write.
+        """
+        media_root = request.get("media_root")
+        if self._cancel_requested(dirs, request_id):
+            published = self._publish(
+                dirs, request_id, DONE, instance, RATE_OP, "cancelled", error=None
+            )
+            if published:
+                stats["cancelled"] += 1
+                LOG.info("Cancelled %s (rate) for %s", request_id, media_root)
+            return published
+        src, rating = self._plan_rate(self.media_roots[media_root], media_root, request)
+        self._perform_rate(src, rating)
+        published = self._publish(dirs, request_id, DONE, instance, RATE_OP, "completed")
+        if published:
+            stats["completed"] += 1
+            LOG.info("Completed %s (rate): %s rating=%d", request_id, request.get("path"), rating)
+        return published
+
+    def _plan_rate(self, nas_root, media_root, request):
+        """Validate a rate request and resolve (src, rating) without writing."""
+        root_real = os.path.realpath(nas_root)
+        if not os.path.isdir(root_real):
+            raise RequestError("media_root_unavailable", media_root)
+        rating = request.get("rating")
+        if isinstance(rating, bool) or not isinstance(rating, int) or rating < 0 or rating > 5:
+            raise RequestError("invalid_rating", "rating must be an integer 0-5")
+        parts = _validate_rel(request.get("path"))
+        src = self._resolve(root_real, parts)
+        if not os.path.lexists(src):
+            raise RequestError("not_found", request.get("path"))
+        if os.path.islink(src):
+            raise RequestError("symlink_rejected", request.get("path"))
+        if not stat.S_ISREG(os.lstat(src).st_mode):
+            raise RequestError("not_regular_file", request.get("path"))
+        ext = os.path.splitext(src)[1].lower()
+        if ext not in self.rating_extensions:
+            raise RequestError("unsupported_rating_type", "rating not supported for %r" % ext)
+        src_real = os.path.realpath(src)
+        if not _is_within(src_real, root_real):
+            raise RequestError("path_outside_root", "source resolves outside media root")
+        if self._in_quarantine(root_real, src_real):
+            raise RequestError("already_quarantined", request.get("path"))
+        return src, rating
+
+    @staticmethod
+    def _in_quarantine(root_real, real_path):
+        for name in ("_Junk", "_Edit"):
+            if _is_within(real_path, os.path.realpath(os.path.join(root_real, name))):
+                return True
+        return False
+
+    def _perform_rate(self, src, rating):
+        """Write EXIF and XMP Rating in place (same inode) and verify the read-back.
+
+        Both groups are written explicitly: the integration's extractor reads
+        EXIF:Rating but falls back to XMP:Rating, so a stale XMP rating would make
+        an unfavourite (0) read back as a favourite. ``-overwrite_original_in_place``
+        mirrors direct mode's piexif insert: the file is rewritten in place rather
+        than replaced, keeping its inode, ownership and permissions.
+        """
+        rc, out, err = self._run_exiftool([
+            "-overwrite_original_in_place",
+            "-charset", "filename=UTF8",
+            "-EXIF:Rating=%d" % rating,
+            "-XMP:Rating=%d" % rating,
+            "--", src,
+        ])
+        if rc != 0:
+            raise RequestError(
+                "rating_write_failed",
+                "exiftool exit %s: %s" % (rc, (err or out).strip()[:200]),
+            )
+        rc, out, err = self._run_exiftool(
+            ["-j", "-G0", "-EXIF:Rating", "-XMP:Rating", "--", src]
+        )
+        if rc != 0:
+            raise RequestError(
+                "rating_verify_failed",
+                "exiftool verify exit %s: %s" % (rc, (err or out).strip()[:200]),
+            )
+        tags = None
+        try:
+            parsed = json.loads(out)
+            if isinstance(parsed, list) and parsed and isinstance(parsed[0], dict):
+                tags = parsed[0]
+        except ValueError:
+            tags = None
+        if not self._rating_matches(tags, rating):
+            raise RequestError(
+                "rating_verify_failed",
+                "read back %r (expected EXIF and XMP rating %d)" % (tags, rating),
+            )
+        _fsync_dir(os.path.dirname(src))
+
+    @staticmethod
+    def _rating_matches(tags, rating):
+        if not isinstance(tags, dict):
+            return False
+        try:
+            return (
+                int(tags.get("EXIF:Rating")) == rating
+                and int(tags.get("XMP:Rating")) == rating
+            )
+        except (TypeError, ValueError):
+            return False
 
     def _recover_from_journal(self, journal, request):
         """Return ("completed", dest_rel) / ("failed", code) for an interrupted
@@ -1046,6 +1286,8 @@ class MoveAgent:
                     "started_at": self._started_at,
                     "last_run_at": utc_now(),
                     "stats": stats,
+                    "ops": self.supported_ops(),
+                    "exiftool_version": self.exiftool_version,
                 }
                 state_dir.write_json(HEARTBEAT_FILE, payload)
         except OSError as err:

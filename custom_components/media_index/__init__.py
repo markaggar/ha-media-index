@@ -1218,6 +1218,70 @@ def _prepare_spool_root_checked(spool_root: str, base_folder: str, instance_name
     prepare_spool_root(spool_root, instance_name)
 
 
+async def _queue_spool_rating(
+    instance: dict, file_path: str, is_favorite: bool, rating: int, file_ext: str
+) -> dict:
+    """Queue an in-place rating write for the NAS helper (move_mode 'spool').
+
+    Mirrors direct mode's write_rating, which only writes JPEG ratings, so other
+    file types stay database-only. The request is queued only when the helper's
+    heartbeat advertises the 'rate' op (it needs ExifTool); a new rating cancels
+    any request still pending for the same file so the latest click wins.
+    """
+    cache_manager = instance["cache_manager"]
+    mover = instance["mover"]
+    response = {
+        "file_path": file_path,
+        "is_favorite": is_favorite,
+        "exif_updated": False,
+        "status": "success",
+    }
+    if file_ext not in {".jpg", ".jpeg"}:
+        response["exif_update"] = "unsupported"
+        return response
+    if not await mover.supports_op(MoveOp.RATE):
+        response["exif_update"] = "unavailable"
+        _LOGGER.debug(
+            "NAS helper does not advertise rating support; favourite for %s is "
+            "stored in the database only",
+            file_path,
+        )
+        return response
+
+    for pending in await cache_manager.find_pending_rate_requests(file_path):
+        await mover.cancel(pending["request_id"])
+    request = MoveRequest(
+        op=MoveOp.RATE, source_path=file_path, request_id=uuid.uuid4().hex, rating=rating
+    )
+    await cache_manager.record_file_move(
+        original_path=file_path,
+        new_path=file_path,
+        reason="rate",
+        request_id=request.request_id,
+        status=MOVE_STATUS_PENDING,
+    )
+    result = await mover.move(request)
+    if result.status == STATUS_QUEUED:
+        response["exif_update"] = "queued"
+        response["request_id"] = request.request_id
+        return response
+    try:
+        await cache_manager.update_move_status(
+            MOVE_STATUS_FAILED,
+            request_id=request.request_id,
+            error=result.error or result.status,
+            settled=True,
+        )
+    except Exception as e:  # noqa: BLE001 - the response still reports the failure
+        _LOGGER.error("Failed to mark rating request %s failed: %s", request.request_id, e)
+    response["exif_update"] = "failed"
+    response["error"] = result.error or result.status
+    _LOGGER.warning(
+        "Could not queue rating write for %s: %s", file_path, result.error or result.status
+    )
+    return response
+
+
 def _get_instance_data(hass: HomeAssistant, call: ServiceCall) -> dict:
     """Resolve the entry_id from a service call and return its instance data dict.
 
@@ -1609,6 +1673,13 @@ def _register_services(hass: HomeAssistant):
             # Determine file type to use appropriate parser
             file_ext = Path(file_path).suffix.lower()
             # Debug: File extension, rating to write (logging removed)
+
+            mover = instance.get("mover")
+            if mover is not None and mover.deferred:
+                # Spool mode: the NAS helper owns writes to the media share
+                return await _queue_spool_rating(
+                    instance, file_path, is_favorite, rating, file_ext
+                )
             
             if file_ext in {'.jpg', '.jpeg', '.png', '.tiff', '.tif', '.heic'}:
                 # Debug: Calling ExifParser.write_rating (logging removed)

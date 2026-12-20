@@ -25,9 +25,11 @@ class _FakeHass:
 class _FakeScanner:
     def __init__(self):
         self.scanned = []
+        self.forced = []
 
     async def scan_file(self, file_path, force=False):
         self.scanned.append(file_path)
+        self.forced.append((file_path, force))
         return True
 
 
@@ -879,6 +881,8 @@ class TestSnapshotReinstateAndRateResults:
         assert row["status"] == "completed"
         assert row["settled"] == 1
         assert scanner.scanned == [original]
+        # Forced so an in-place rewrite that preserves mtime is still re-extracted
+        assert scanner.forced == [(original, True)]
         # Rating writes never remove the file from the index
         assert await cache.get_file_by_path(original) is not None
 

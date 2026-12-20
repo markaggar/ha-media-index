@@ -252,8 +252,9 @@ class SpoolReconciler:
             return
 
         if reason == "rate":
-            # File mtime changed; refresh the index row (re-extracts the rating)
-            await self._scanner.scan_file(row["original_path"])
+            # The rating was rewritten in place; force re-extraction so the index
+            # row reflects the file even if its mtime was preserved.
+            await self._scanner.scan_file(row["original_path"], force=True)
             await self._cache.update_move_status(
                 MOVE_STATUS_COMPLETED, request_id=request_id, error=None, settled=True
             )

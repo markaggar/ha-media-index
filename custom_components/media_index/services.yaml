@@ -361,7 +361,7 @@ scan_folder:
 
 mark_favorite:
   name: Mark File as Favorite
-  description: Mark a file as favorite (updates EXIF and database)
+  description: Mark a file as favorite (updates EXIF and database). In spool mode the database is updated immediately and the JPEG rating write is queued for the NAS helper when it advertises 'rate' support (ExifTool); the response reports exif_update as queued, unsupported, unavailable or failed.
   target:
     entity:
       integration: media_index
