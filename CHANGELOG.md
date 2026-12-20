@@ -5,6 +5,24 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.9.3] - 2026-12-19
+
+### Added
+
+- **Spool mode for read-only media shares**: New per-instance **File move mode** option (`move_mode`: `direct` default, or `spool`) and **Spool folder** option (`spool_folder`) let Media Index work while Home Assistant has read-only access to the media share. Instead of calling `shutil.move` inside Home Assistant, `delete_media`, `mark_for_edit`, `restore_edited_files` and `restore_deleted_files` write declarative JSON requests to a spool folder and reconcile result files written by a NAS-side helper. Direct mode is unchanged. Also new options: `spool_poll_interval` (default 5 s), `spool_max_pending` (default 200) and `spool_pending_timeout_hours` (default 24). One spool share per NAS can serve multiple Media Index instances: each entry automatically uses its own subfolder (e.g. `PhotoLibrary_01KRSCB3`) for inbox, cancel markers and results.
+
+- **NAS move agent (`NAS_utils/media_index_move_agent.py`)**: Standalone Python 3.8+ helper (standard library only) for spool mode. Scans every instance subfolder under the shared spool root, validates requests strictly (mapped `media_root`, relative paths, realpath containment, symlink/extension/quarantine checks), honours cancel markers, performs `_Junk` / `_Edit` / restore moves atomically (collision suffixes for `_Junk`, overwrite semantics for `_Edit`), writes result files, maintains `_state/heartbeat.json`, and prunes old results. Run from Synology Task Scheduler with `--once` on a schedule or `--loop --sleep N` at boot. See `NAS_utils/MEDIA_INDEX_MOVE_AGENT.md`.
+
+- **Spool-mode service responses**: In spool mode `delete_media` and `mark_for_edit` return `status: "queued"` with a `request_id`; restore services return `queued` and `cancelled` counts and per-item `"queued"` / `"cancelled"` statuses. Restore requests made while a move is still pending cancel the pending request instead; if the helper already processed it, an inverse restore is queued automatically.
+
+- **Spool sensor attributes**: The index sensor now reports `move_mode` and, in spool mode, `spool_folder`, `spool_instance`, `pending_moves`, `failed_moves`, `helper_last_seen` and `helper_stale`.
+
+### Changed
+
+- **File operations go through a `FileMover` abstraction**: Direct moves are handled by `DirectMover` (existing behaviour), spooled moves by `SpoolMover` and result reconciliation by `SpoolReconciler`. `move_history` gains `request_id`, `status`, `error` and `updated_at`; the scanner and watcher skip files with a pending move so they cannot reappear before the helper runs.
+
+- **Direct-mode read-only media shares**: A `PermissionError` in direct mode now returns an error mentioning the read-only share and pointing to `move_mode: spool`; it does not silently fall back.
+
 ## [1.9.2] - 2026-07-28
 
 ### Added

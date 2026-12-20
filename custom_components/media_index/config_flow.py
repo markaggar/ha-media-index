@@ -35,6 +35,11 @@ from .const import (
     CONF_AUTO_CLEANUP,
     CONF_CLEANUP_SCHEDULE,
     CONF_CLEANUP_TIME,
+    CONF_MOVE_MODE,
+    CONF_SPOOL_FOLDER,
+    CONF_SPOOL_POLL_INTERVAL,
+    CONF_SPOOL_MAX_PENDING,
+    CONF_SPOOL_PENDING_TIMEOUT_HOURS,
     DEFAULT_BASE_FOLDER,
     DEFAULT_SCAN_ON_STARTUP,
     DEFAULT_SCAN_SCHEDULE,
@@ -56,9 +61,17 @@ from .const import (
     DEFAULT_AUTO_CLEANUP,
     DEFAULT_CLEANUP_SCHEDULE,
     DEFAULT_CLEANUP_TIME,
+    DEFAULT_MOVE_MODE,
+    DEFAULT_SPOOL_POLL_INTERVAL,
+    DEFAULT_SPOOL_MAX_PENDING,
+    DEFAULT_SPOOL_PENDING_TIMEOUT_HOURS,
+    MOVE_MODE_SPOOL,
+    MOVE_MODES,
     SCAN_SCHEDULES,
     CLEANUP_SCHEDULES,
 )
+from .file_mover import prepare_spool_root, spool_instance_dir_name
+
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -73,6 +86,16 @@ def _sanitize_title(text: str) -> str:
     result = sanitize_unicode_to_ascii(text)
     # Use default fallback if sanitization returned empty (non-decomposable Unicode)
     return result if result else "Media Index"
+
+
+def _validate_spool_folder(spool_folder: str, base_folder: str, entry_id: str) -> None:
+    """Validate and prepare a spool folder (raises ValueError/OSError on failure)."""
+    base_real = os.path.realpath(base_folder)
+    spool_real = os.path.realpath(spool_folder)
+    base_prefix = base_real.rstrip(os.sep) + os.sep
+    if spool_real == base_real or spool_real.startswith(base_prefix):
+        raise ValueError("spool_folder must not be inside base_folder")
+    prepare_spool_root(spool_folder, spool_instance_dir_name(entry_id, base_folder))
 
 
 class MediaIndexConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
@@ -209,6 +232,7 @@ class MediaIndexOptionsFlow(config_entries.OptionsFlow):
         self, user_input: dict[str, Any] | None = None
     ) -> FlowResult:
         """Manage the options."""
+        errors: dict[str, str] = {}
         if user_input is not None:
             # Parse watched folders from comma-separated string
             watched_folders_str = user_input.get(CONF_WATCHED_FOLDERS, "")
@@ -219,8 +243,33 @@ class MediaIndexOptionsFlow(config_entries.OptionsFlow):
             
             user_input[CONF_WATCHED_FOLDERS] = watched_folders
 
-            # Update config entry options
-            return self.async_create_entry(title="", data=user_input)
+            # Validate file move settings
+            move_mode = user_input.get(CONF_MOVE_MODE, DEFAULT_MOVE_MODE)
+            spool_folder = (user_input.get(CONF_SPOOL_FOLDER) or "").strip()
+            user_input[CONF_SPOOL_FOLDER] = spool_folder
+            if move_mode == MOVE_MODE_SPOOL:
+                if not spool_folder:
+                    errors[CONF_SPOOL_FOLDER] = "spool_folder_required"
+                else:
+                    base_folder = self.config_entry.data.get(
+                        CONF_BASE_FOLDER, DEFAULT_BASE_FOLDER
+                    )
+                    try:
+                        await self.hass.async_add_executor_job(
+                            _validate_spool_folder,
+                            spool_folder,
+                            base_folder,
+                            self.config_entry.entry_id,
+                        )
+                    except Exception as err:  # noqa: BLE001 - reported on the form
+                        _LOGGER.warning(
+                            "Spool folder validation failed for %s: %s", spool_folder, err
+                        )
+                        errors[CONF_SPOOL_FOLDER] = "spool_folder_not_writable"
+
+            if not errors:
+                # Update config entry options
+                return self.async_create_entry(title="", data=user_input)
 
         # Get current values (options take precedence over data)
         current_media_source_uri = self.config_entry.options.get(
@@ -317,9 +366,45 @@ class MediaIndexOptionsFlow(config_entries.OptionsFlow):
             CONF_CLEANUP_TIME,
             self.config_entry.data.get(CONF_CLEANUP_TIME, DEFAULT_CLEANUP_TIME),
         )
+        current_move_mode = self.config_entry.options.get(
+            CONF_MOVE_MODE,
+            self.config_entry.data.get(CONF_MOVE_MODE, DEFAULT_MOVE_MODE),
+        )
+        current_spool_folder = self.config_entry.options.get(
+            CONF_SPOOL_FOLDER,
+            self.config_entry.data.get(CONF_SPOOL_FOLDER, ""),
+        )
+        current_spool_poll_interval = self.config_entry.options.get(
+            CONF_SPOOL_POLL_INTERVAL,
+            self.config_entry.data.get(CONF_SPOOL_POLL_INTERVAL, DEFAULT_SPOOL_POLL_INTERVAL),
+        )
+        current_spool_max_pending = self.config_entry.options.get(
+            CONF_SPOOL_MAX_PENDING,
+            self.config_entry.data.get(CONF_SPOOL_MAX_PENDING, DEFAULT_SPOOL_MAX_PENDING),
+        )
+        current_spool_timeout_hours = self.config_entry.options.get(
+            CONF_SPOOL_PENDING_TIMEOUT_HOURS,
+            self.config_entry.data.get(
+                CONF_SPOOL_PENDING_TIMEOUT_HOURS, DEFAULT_SPOOL_PENDING_TIMEOUT_HOURS
+            ),
+        )
+        # Preserve submitted spool settings when re-showing the form after a validation error
+        if user_input is not None:
+            current_move_mode = user_input.get(CONF_MOVE_MODE, current_move_mode)
+            current_spool_folder = user_input.get(CONF_SPOOL_FOLDER, current_spool_folder)
+            current_spool_poll_interval = user_input.get(
+                CONF_SPOOL_POLL_INTERVAL, current_spool_poll_interval
+            )
+            current_spool_max_pending = user_input.get(
+                CONF_SPOOL_MAX_PENDING, current_spool_max_pending
+            )
+            current_spool_timeout_hours = user_input.get(
+                CONF_SPOOL_PENDING_TIMEOUT_HOURS, current_spool_timeout_hours
+            )
 
         return self.async_show_form(
             step_id="init",
+            errors=errors,
             data_schema=vol.Schema(
                 {
                     vol.Optional(
@@ -389,6 +474,21 @@ class MediaIndexOptionsFlow(config_entries.OptionsFlow):
                     vol.Optional(
                         CONF_CLEANUP_TIME, default=current_cleanup_time
                     ): str,
+                    vol.Optional(
+                        CONF_MOVE_MODE, default=current_move_mode
+                    ): selector.SelectSelector({"options": MOVE_MODES}),
+                    vol.Optional(
+                        CONF_SPOOL_FOLDER, default=current_spool_folder
+                    ): str,
+                    vol.Optional(
+                        CONF_SPOOL_POLL_INTERVAL, default=current_spool_poll_interval
+                    ): vol.All(vol.Coerce(int), vol.Range(min=1, max=300)),
+                    vol.Optional(
+                        CONF_SPOOL_MAX_PENDING, default=current_spool_max_pending
+                    ): vol.All(vol.Coerce(int), vol.Range(min=1, max=10000)),
+                    vol.Optional(
+                        CONF_SPOOL_PENDING_TIMEOUT_HOURS, default=current_spool_timeout_hours
+                    ): vol.All(vol.Coerce(int), vol.Range(min=1, max=720)),
                 }
             ),
         )

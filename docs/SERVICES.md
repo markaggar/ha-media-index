@@ -16,6 +16,25 @@ target:
 - `entity_id: sensor.media_index_photos_total_files` - Target specific instance
 - Omit target - Operates on all configured instances
 
+## Spool Mode (Read-Only Media Shares)
+
+When a Media Index instance is configured with `move_mode: spool`, file operations (`delete_media`, `mark_for_edit`, `restore_edited_files`, `restore_deleted_files`) do not move files inside Home Assistant. Instead they queue a request in the configured spool folder, and a helper on the NAS (`NAS_utils/media_index_move_agent.py`) performs the move and writes a result that Media Index reconciles. This lets Home Assistant keep **read-only** access to the media share.
+
+**Service responses in spool mode**
+
+| Service | Direct mode | Spool mode |
+|---|---|---|
+| `delete_media` | `{file_path, junk_path, status: "success"}` | `{file_path, junk_path, status: "queued", request_id}` |
+| `mark_for_edit` | `{file_path, edit_path, status: "success"}` | `{file_path, edit_path, status: "queued", request_id}` |
+| `restore_edited_files` / `restore_deleted_files` | `{total_pending, restored, failed, results[]}` | same fields plus `queued` and `cancelled` counts; per-item `results[].status` is `"queued"` or `"cancelled"` (plus `"not_found"` etc.) |
+
+- `status: "queued"` means the database has been updated and the request is waiting for the NAS helper; completion is asynchronous. Follow the index sensor attributes `pending_moves`, `failed_moves`, `helper_last_seen` and `helper_stale` to monitor progress.
+- If a restore is requested while the original move is still pending, the pending request is cancelled via a cancel marker and the file never leaves its original location; if the helper had already processed it, an inverse restore is queued automatically.
+- Errors (invalid path, unwritable spool, queue full, read-only share in direct mode) still return `{status: "error", error: "..."}`.
+- Direct mode responses are unchanged.
+
+**Setup:** in **Settings → Devices & Services → Media Index → Configure**, set **File move mode** to `spool` and **Spool folder** to a writable path outside the media folder. Multiple instances can share one spool folder on the same NAS; each instance uses its own auto-created subfolder. Configure the helper's `media_roots` map for each instance's `base_folder` — see [`NAS_utils/MEDIA_INDEX_MOVE_AGENT.md`](../NAS_utils/MEDIA_INDEX_MOVE_AGENT.md).
+
 ## User Services
 
 ### `media_index.restore_edited_files`
@@ -49,6 +68,8 @@ data:
 ```
 
 **Recommendation:** Run this service periodically (weekly/monthly) as part of your media management workflow.
+
+**Spool mode:** In spool mode the restore is queued and the response includes `queued`/`cancelled` counts with per-item status — see [Spool Mode (Read-Only Media Shares)](#spool-mode-read-only-media-shares).
 
 ### `media_index.check_file_exists`
 
@@ -545,6 +566,8 @@ data:
   media_source_uri: media-source://media_source/media/Photo/PhotoLibrary/blurry.jpg
 ```
 
+**Spool mode:** returns `status: "queued"` with a `request_id`; the move is performed by the NAS helper — see [Spool Mode (Read-Only Media Shares)](#spool-mode-read-only-media-shares).
+
 ### `media_index.mark_for_edit`
 
 Mark a file for editing (moves to `_Edit` folder).
@@ -567,6 +590,8 @@ service: media_index.mark_for_edit
 data:
   media_source_uri: media-source://media_source/media/Photo/PhotoLibrary/needs_crop.jpg
 ```
+
+**Spool mode:** returns `status: "queued"` with a `request_id`; the move is performed by the NAS helper — see [Spool Mode (Read-Only Media Shares)](#spool-mode-read-only-media-shares).
 
 ## Maintenance Services
 

@@ -8,6 +8,18 @@ from typing import Optional, Dict, List, Any
 
 _LOGGER = logging.getLogger(__name__)
 
+# Sentinel for update_move_status(error=...) — distinguishes "leave error unchanged"
+# from "set error to NULL".
+_UNSET = object()
+
+# move_history statuses
+MOVE_STATUS_PENDING = "pending"
+MOVE_STATUS_COMPLETED = "completed"
+MOVE_STATUS_FAILED = "failed"
+MOVE_STATUS_CANCELLED = "cancelled"
+MOVE_STATUS_RESTORED = "restored"
+MOVE_STATUS_RESTORE_PENDING = "restore_pending"
+
 class CacheManager:
     """Manage SQLite cache for media files."""
     
@@ -200,7 +212,11 @@ class CacheManager:
                 moved_at INTEGER NOT NULL,
                 move_reason TEXT,
                 restored INTEGER DEFAULT 0,
-                restored_at INTEGER
+                restored_at INTEGER,
+                request_id TEXT,
+                status TEXT,
+                error TEXT,
+                updated_at INTEGER
             )
         """)
         
@@ -301,6 +317,35 @@ class CacheManager:
                     continue
                 _LOGGER.info("Adding column '%s' to sync_state table", col_name)
                 await self._db.execute(f"ALTER TABLE sync_state ADD COLUMN {col_name} {col_type}")
+
+        await self._db.commit()
+
+        # Add spool-move tracking columns to move_history
+        async with self._db.execute("PRAGMA table_info(move_history)") as cursor:
+            move_columns = [col[1] for col in await cursor.fetchall()]
+        move_new_columns = {
+            "request_id": "TEXT",
+            "status": "TEXT",
+            "error": "TEXT",
+            "updated_at": "INTEGER",
+        }
+        move_allowed_col_names = set(move_new_columns.keys())
+        move_allowed_col_types = {"TEXT", "INTEGER"}
+        for col_name, col_type in move_new_columns.items():
+            if col_name not in move_columns:
+                if col_name not in move_allowed_col_names or col_type not in move_allowed_col_types:
+                    _LOGGER.error("Attempted to add invalid move_history column: %s %s", col_name, col_type)
+                    continue
+                _LOGGER.info("Adding column '%s' to move_history table", col_name)
+                await self._db.execute(f"ALTER TABLE move_history ADD COLUMN {col_name} {col_type}")
+        # Existing rows predate status tracking and were performed synchronously
+        await self._db.execute(
+            "UPDATE move_history SET status = 'completed' WHERE status IS NULL"
+        )
+        await self._db.execute("""
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_move_history_request_id
+            ON move_history(request_id)
+        """)
 
         await self._db.commit()
         _LOGGER.debug("Database migrations completed")
@@ -2558,25 +2603,36 @@ class CacheManager:
         self, 
         original_path: str, 
         new_path: str, 
-        reason: str = None
+        reason: str = None,
+        request_id: str = None,
+        status: str = MOVE_STATUS_COMPLETED,
+        error: str = None,
     ) -> None:
-        """Record a file move to move_history table.
+        """Record a file move (or queued move request) to move_history table.
         
         Args:
             original_path: Original file path
-            new_path: New file path
-            reason: Reason for move (e.g., "edit", "junk")
+            new_path: New file path (for queued moves: expected destination)
+            reason: Reason for move (e.g., "edit", "junk", "restore")
+            request_id: Spool request id (spool mode only; None in direct mode)
+            status: Move status (see MOVE_STATUS_* constants)
+            error: Error message when status is failed
         """
         import time
         
+        now = int(time.time())
         await self._db.execute(
             """INSERT INTO move_history 
-               (original_path, new_path, moved_at, move_reason, restored)
-               VALUES (?, ?, ?, ?, 0)""",
-            (original_path, new_path, int(time.time()), reason)
+               (original_path, new_path, moved_at, move_reason, restored,
+                request_id, status, error, updated_at)
+               VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?)""",
+            (original_path, new_path, now, reason, request_id, status, error, now)
         )
         await self._db.commit()
-        _LOGGER.debug("Recorded move: %s -> %s (reason: %s)", original_path, new_path, reason)
+        _LOGGER.debug(
+            "Recorded move: %s -> %s (reason: %s, status: %s, request_id: %s)",
+            original_path, new_path, reason, status, request_id
+        )
     
     async def get_pending_restores(self, folder_path: str = None) -> list:
         """Get list of files that can be restored.
@@ -2587,16 +2643,23 @@ class CacheManager:
         Returns:
             List of move history records that haven't been restored
         """
+        # Exclude in-flight restore rows, cancelled/failed moves, and restore rows
+        # themselves (restore rows point at the original location, not a folder).
+        base_where = (
+            "restored = 0 "
+            "AND (status IS NULL OR status NOT IN ('restore_pending', 'cancelled', 'failed')) "
+            "AND (move_reason IS NULL OR move_reason != 'restore')"
+        )
         if folder_path:
-            query = """SELECT id, original_path, new_path, moved_at, move_reason
+            query = f"""SELECT id, original_path, new_path, moved_at, move_reason, request_id, status
                       FROM move_history 
-                      WHERE restored = 0 AND new_path LIKE ?
+                      WHERE {base_where} AND new_path LIKE ?
                       ORDER BY moved_at DESC"""
             params = (f"%{folder_path}%",)
         else:
-            query = """SELECT id, original_path, new_path, moved_at, move_reason
+            query = f"""SELECT id, original_path, new_path, moved_at, move_reason, request_id, status
                       FROM move_history 
-                      WHERE restored = 0
+                      WHERE {base_where}
                       ORDER BY moved_at DESC"""
             params = ()
         
@@ -2609,7 +2672,159 @@ class CacheManager:
                 "original_path": row[1],
                 "new_path": row[2],
                 "moved_at": row[3],
-                "move_reason": row[4]
+                "move_reason": row[4],
+                "request_id": row[5],
+                "status": row[6],
+            }
+            for row in rows
+        ]
+
+    async def update_move_status(
+        self,
+        status: str,
+        *,
+        move_id: int = None,
+        request_id: str = None,
+        new_path: str = None,
+        error: Any = _UNSET,
+    ) -> bool:
+        """Update the status (and optionally path/error) of a move_history row.
+
+        Args:
+            status: New status value
+            move_id: Target row id (alternative to request_id)
+            request_id: Target row request id (alternative to move_id)
+            new_path: Optional replacement for new_path (helper-reported destination)
+            error: New error text; pass None to clear; omit to leave unchanged
+
+        Returns:
+            True if a row was updated
+        """
+        import time
+
+        if move_id is None and request_id is None:
+            raise ValueError("update_move_status requires move_id or request_id")
+
+        set_clauses = ["status = ?", "updated_at = ?"]
+        params: list = [status, int(time.time())]
+        if new_path is not None:
+            set_clauses.append("new_path = ?")
+            params.append(new_path)
+        if error is not _UNSET:
+            set_clauses.append("error = ?")
+            params.append(error)
+
+        where = "id = ?" if move_id is not None else "request_id = ?"
+        params.append(move_id if move_id is not None else request_id)
+
+        cursor = await self._db.execute(
+            f"UPDATE move_history SET {', '.join(set_clauses)} WHERE {where}",
+            params,
+        )
+        await self._db.commit()
+        updated = cursor.rowcount > 0
+        _LOGGER.debug(
+            "Updated move status (%s=%s) -> %s (updated=%s)",
+            where, params[-1], status, updated
+        )
+        return updated
+
+    async def get_pending_move_paths(self) -> set:
+        """Return original paths of moves still waiting for the helper (status=pending)."""
+        async with self._db.execute(
+            "SELECT original_path FROM move_history WHERE status = 'pending' AND restored = 0"
+        ) as cursor:
+            rows = await cursor.fetchall()
+        return {row[0] for row in rows}
+
+    async def count_pending_moves(self) -> int:
+        """Return the number of queued moves without a result yet."""
+        async with self._db.execute(
+            "SELECT COUNT(*) FROM move_history WHERE status = 'pending'"
+        ) as cursor:
+            row = await cursor.fetchone()
+        return row[0] if row else 0
+
+    async def count_failed_moves(self) -> int:
+        """Return the number of failed move requests (restore failures excluded)."""
+        async with self._db.execute(
+            "SELECT COUNT(*) FROM move_history "
+            "WHERE status = 'failed' AND restored = 0 "
+            "AND (move_reason IS NULL OR move_reason != 'restore')"
+        ) as cursor:
+            row = await cursor.fetchone()
+        return row[0] if row else 0
+
+    async def get_move_by_request_id(self, request_id: str) -> dict | None:
+        """Return the move_history row for a spool request id, or None."""
+        async with self._db.execute(
+            """SELECT id, original_path, new_path, moved_at, move_reason, restored,
+                      request_id, status, error, updated_at
+               FROM move_history WHERE request_id = ?""",
+            (request_id,),
+        ) as cursor:
+            row = await cursor.fetchone()
+        if row is None:
+            return None
+        return {
+            "id": row[0],
+            "original_path": row[1],
+            "new_path": row[2],
+            "moved_at": row[3],
+            "move_reason": row[4],
+            "restored": row[5],
+            "request_id": row[6],
+            "status": row[7],
+            "error": row[8],
+            "updated_at": row[9],
+        }
+
+    async def find_active_move_for_original(self, original_path: str) -> dict | None:
+        """Return the latest un-restored junk/edit move row for an original path."""
+        async with self._db.execute(
+            """SELECT id, original_path, new_path, move_reason, restored, request_id, status
+               FROM move_history
+               WHERE original_path = ?
+                 AND (move_reason IS NULL OR move_reason != 'restore')
+                 AND restored = 0
+               ORDER BY id DESC LIMIT 1""",
+            (original_path,),
+        ) as cursor:
+            row = await cursor.fetchone()
+        if row is None:
+            return None
+        return {
+            "id": row[0],
+            "original_path": row[1],
+            "new_path": row[2],
+            "move_reason": row[3],
+            "restored": row[4],
+            "request_id": row[5],
+            "status": row[6],
+        }
+
+    async def get_stale_pending_moves(self, cutoff_ts: int) -> list:
+        """Return pending/restore_pending rows whose last update is older than cutoff."""
+        async with self._db.execute(
+            """SELECT id, original_path, new_path, move_reason, request_id, status,
+                      moved_at, updated_at
+               FROM move_history
+               WHERE status IN ('pending', 'restore_pending')
+                 AND COALESCE(updated_at, moved_at) < ?
+               ORDER BY id""",
+            (cutoff_ts,),
+        ) as cursor:
+            rows = await cursor.fetchall()
+        return [
+            {
+                "id": row[0],
+                "original_path": row[1],
+                "new_path": row[2],
+                "move_reason": row[3],
+                "request_id": row[4],
+                "status": row[5],
+                "moved_at": row[6],
+                "updated_at": row[7],
             }
             for row in rows
         ]

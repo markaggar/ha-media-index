@@ -65,9 +65,18 @@
           "burst_index_after_scan": "Re-index Burst Groups After Each Full Scan",
           "auto_cleanup": "Enable automatic cleanup (remove deleted files from database)",
           "cleanup_schedule": "Cleanup schedule",
-          "cleanup_time": "Cleanup time (HH:MM, e.g. 02:00)"
+          "cleanup_time": "Cleanup time (HH:MM, e.g. 02:00)",
+          "move_mode": "File move mode (direct = HA moves files; spool = requests a NAS-side helper to move files)",
+          "spool_folder": "Spool folder (shared filesystem path HA can write to, outside the media folder; each Media Index instance uses its own subfolder, so instances can share one spool on the same NAS)",
+          "spool_poll_interval": "Spool poll interval (seconds)",
+          "spool_max_pending": "Maximum queued move requests",
+          "spool_pending_timeout_hours": "Pending move timeout (hours)"
         }
       }
+    },
+    "error": {
+      "spool_folder_required": "A spool folder is required when move mode is 'spool'.",
+      "spool_folder_not_writable": "The spool folder is not writable by Home Assistant, or it is inside the media folder. Choose a separate writable folder."
     }
   }
 }

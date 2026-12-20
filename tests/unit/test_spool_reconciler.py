@@ -1,0 +1,538 @@
+"""Unit tests for SpoolReconciler (phase 3) using simulated helper results."""
+
+import json
+import os
+import sys
+import time
+
+import pytest
+import pytest_asyncio
+
+_REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+if _REPO not in sys.path:
+    sys.path.insert(0, _REPO)
+
+from custom_components.media_index.cache_manager import CacheManager
+from custom_components.media_index.file_mover import SpoolMover
+from custom_components.media_index.spool_reconciler import SpoolReconciler
+
+
+class _FakeHass:
+    async def async_add_executor_job(self, func, *args):
+        return func(*args)
+
+
+class _FakeScanner:
+    def __init__(self):
+        self.scanned = []
+
+    async def scan_file(self, file_path, force=False):
+        self.scanned.append(file_path)
+        return True
+
+
+INSTANCE = "media_test"
+
+
+@pytest_asyncio.fixture
+async def env(tmp_path):
+    base = tmp_path / "media"
+    base.mkdir()
+    spool_root = tmp_path / "spool"
+    spool = spool_root / INSTANCE
+    for d in ("inbox", "processing", "done", "failed", "cancelled"):
+        (spool / d).mkdir(parents=True)
+    (spool_root / "_state").mkdir(parents=True)
+    cache = CacheManager(str(tmp_path / "test.db"))
+    assert await cache.async_setup()
+    hass = _FakeHass()
+    mover = SpoolMover(
+        hass, str(base), str(spool_root), INSTANCE, cache_manager=cache, max_pending=100
+    )
+    scanner = _FakeScanner()
+    reconciler = SpoolReconciler(
+        hass, mover, cache, scanner, str(base), str(spool_root), INSTANCE,
+        pending_timeout_hours=24,
+    )
+    yield {
+        "base": base,
+        "spool": spool,
+        "spool_root": spool_root,
+        "cache": cache,
+        "mover": mover,
+        "scanner": scanner,
+        "reconciler": reconciler,
+    }
+    await cache.close()
+
+
+def _file_data(path):
+    return {
+        "path": path,
+        "filename": os.path.basename(path),
+        "folder": os.path.dirname(path),
+        "file_type": "image",
+        "file_size": 100,
+        "modified_time": "2024-01-01T00:00:00",
+        "created_time": "2024-01-01T00:00:00",
+    }
+
+
+def _write_result(spool, subdir, request_id, op, status, dest_path=None, error=None):
+    payload = {
+        "version": 1,
+        "request_id": request_id,
+        "op": op,
+        "status": status,
+        "dest_path": dest_path,
+        "error": error,
+        "completed_at": "2026-12-19T18:00:00Z",
+        "helper_version": "1.0.0",
+    }
+    path = spool / subdir / f"{request_id}.json"
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    return path
+
+
+def _inbox_requests(spool):
+    return sorted(p.name for p in (spool / "inbox").glob("*.json"))
+
+
+async def _row(env, request_id):
+    return await env["cache"].get_move_by_request_id(request_id)
+
+
+# ─── completed / failed results ──────────────────────────────────────────────
+
+
+class TestResultHandling:
+    async def test_completed_junk_updates_row_and_index(self, env):
+        base, spool, cache = env["base"], env["spool"], env["cache"]
+        rid = "a" * 32
+        original = str(base / "2024" / "img.jpg")
+        expected = str(base / "_Junk" / "img.jpg")
+        await cache.add_file(_file_data(original))
+        await cache.record_file_move(
+            original, expected, "junk", request_id=rid, status="pending"
+        )
+        await cache.delete_file(original)  # delete_media removes the DB row on enqueue
+
+        _write_result(spool, "done", rid, "junk", "completed", dest_path="_Junk/img_1.jpg")
+        stats = await env["reconciler"].reconcile_once()
+
+        assert stats["completed"] == 1
+        row = await _row(env, rid)
+        assert row["status"] == "completed"
+        assert row["new_path"] == str(base / "_Junk" / "img_1.jpg")
+        assert row["error"] is None
+        assert not (spool / "done" / f"{rid}.json").exists()
+        assert await cache.get_file_by_path(original) is None
+
+    async def test_completed_rejects_invalid_dest_path(self, env):
+        base, spool, cache = env["base"], env["spool"], env["cache"]
+        rid = "b" * 32
+        original = str(base / "img.jpg")
+        expected = str(base / "_Junk" / "img.jpg")
+        await cache.record_file_move(original, expected, "junk", request_id=rid, status="pending")
+
+        _write_result(spool, "done", rid, "junk", "completed", dest_path="../evil.jpg")
+        await env["reconciler"].reconcile_once()
+
+        row = await _row(env, rid)
+        assert row["status"] == "completed"
+        assert row["new_path"] == expected
+
+    async def test_failed_junk_records_error_and_rescans(self, env):
+        base, spool, cache, scanner = (
+            env["base"], env["spool"], env["cache"], env["scanner"]
+        )
+        rid = "c" * 32
+        original = str(base / "img.jpg")
+        await cache.record_file_move(
+            original, str(base / "_Junk" / "img.jpg"), "junk",
+            request_id=rid, status="pending",
+        )
+
+        _write_result(spool, "failed", rid, "junk", "failed", error="not_found")
+        stats = await env["reconciler"].reconcile_once()
+
+        assert stats["failed"] == 1
+        row = await _row(env, rid)
+        assert row["status"] == "failed"
+        assert row["error"] == "not_found"
+        # File is still at original location → bring it back into the index
+        assert scanner.scanned == [original]
+        assert not (spool / "failed" / f"{rid}.json").exists()
+
+    async def test_failed_result_in_done_dir_uses_status_field(self, env):
+        base, spool, cache = env["base"], env["spool"], env["cache"]
+        rid = "d" * 32
+        original = str(base / "img.jpg")
+        await cache.record_file_move(
+            original, str(base / "_Junk" / "img.jpg"), "junk",
+            request_id=rid, status="pending",
+        )
+        _write_result(spool, "done", rid, "junk", "failed", error="path_outside_root")
+        await env["reconciler"].reconcile_once()
+        row = await _row(env, rid)
+        assert row["status"] == "failed"
+        assert row["error"] == "path_outside_root"
+
+    async def test_cancelled_result_marks_cancelled_and_rescans(self, env):
+        base, spool, cache, scanner = (
+            env["base"], env["spool"], env["cache"], env["scanner"]
+        )
+        rid = "e" * 32
+        original = str(base / "img.jpg")
+        await cache.record_file_move(
+            original, str(base / "_Junk" / "img.jpg"), "junk",
+            request_id=rid, status="pending",
+        )
+        _write_result(spool, "done", rid, "junk", "cancelled")
+        stats = await env["reconciler"].reconcile_once()
+
+        assert stats["cancelled"] == 1
+        row = await _row(env, rid)
+        assert row["status"] == "cancelled"
+        assert row["restored"] == 1
+        assert scanner.scanned == [original]
+
+    async def test_unknown_request_id_ignored_and_removed(self, env):
+        spool = env["spool"]
+        _write_result(spool, "done", "9" * 32, "junk", "completed", dest_path="_Junk/x.jpg")
+        stats = await env["reconciler"].reconcile_once()
+        assert stats == {
+            "completed": 0, "failed": 0, "cancelled": 0, "timed_out": 0, "inverse_restores": 0,
+        }
+        assert not (spool / "done" / ("9" * 32 + ".json")).exists()
+
+    async def test_malformed_result_retried_until_readable(self, env):
+        base, spool, cache = env["base"], env["spool"], env["cache"]
+        rid = "0" * 32
+        original = str(base / "img.jpg")
+        expected = str(base / "_Junk" / "img.jpg")
+        await cache.record_file_move(
+            original, expected, "junk", request_id=rid, status="pending"
+        )
+        # Simulates a partial/not-yet-flushed file over a network mount
+        bad = spool / "done" / f"{rid}.json"
+        bad.write_text("{not json", encoding="utf-8")
+        stats = await env["reconciler"].reconcile_once()
+        assert stats["completed"] == 0
+        assert bad.exists()  # not deleted, will be retried
+
+        _write_result(spool, "done", rid, "junk", "completed", dest_path="_Junk/img.jpg")
+        stats = await env["reconciler"].reconcile_once()
+        assert stats["completed"] == 1
+        assert (await _row(env, rid))["status"] == "completed"
+
+    async def test_duplicate_result_processing_is_idempotent(self, env):
+        base, spool, cache = env["base"], env["spool"], env["cache"]
+        rid = "f" * 32
+        original = str(base / "img.jpg")
+        expected = str(base / "_Junk" / "img.jpg")
+        await cache.record_file_move(
+            original, expected, "junk", request_id=rid, status="pending"
+        )
+        for _ in range(2):
+            _write_result(spool, "done", rid, "junk", "completed", dest_path="_Junk/img.jpg")
+            await env["reconciler"].reconcile_once()
+        row = await _row(env, rid)
+        assert row["status"] == "completed"
+        assert row["new_path"] == expected
+
+
+# ─── timeout sweep ───────────────────────────────────────────────────────────
+
+
+class TestTimeoutSweep:
+    async def test_stale_pending_fails_and_rescans(self, env):
+        base, cache, scanner = env["base"], env["cache"], env["scanner"]
+        rid = "1" * 32
+        original = str(base / "img.jpg")
+        await cache.record_file_move(
+            original, str(base / "_Junk" / "img.jpg"), "junk",
+            request_id=rid, status="pending",
+        )
+        old = int(time.time()) - 48 * 3600
+        await cache._db.execute(
+            "UPDATE move_history SET moved_at = ?, updated_at = ? WHERE request_id = ?",
+            (old, old, rid),
+        )
+        await cache._db.commit()
+        stats = await env["reconciler"].reconcile_once()
+
+        assert stats["timed_out"] == 1
+        row = await _row(env, rid)
+        assert row["status"] == "failed"
+        assert row["error"] == "helper_timeout"
+        assert scanner.scanned == [original]
+
+    async def test_fresh_pending_not_timed_out(self, env):
+        base, cache = env["base"], env["cache"]
+        rid = "2" * 32
+        await cache.record_file_move(
+            str(base / "img.jpg"), str(base / "_Junk" / "img.jpg"), "junk",
+            request_id=rid, status="pending",
+        )
+        stats = await env["reconciler"].reconcile_once()
+        assert stats["timed_out"] == 0
+        assert (await _row(env, rid))["status"] == "pending"
+
+    async def test_stale_restore_pending_unblocks_source(self, env):
+        base, cache = env["base"], env["cache"]
+        original = str(base / "img.jpg")
+        rid = "3" * 32
+        src_id = await _insert_move(cache, original, str(base / "_Junk" / "img.jpg"), "junk", "restore_pending")
+        await cache.record_file_move(
+            original, original, "restore", request_id=rid, status="restore_pending"
+        )
+        old = int(time.time()) - 48 * 3600
+        await cache._db.execute(
+            "UPDATE move_history SET moved_at = ?, updated_at = ? WHERE request_id = ?",
+            (old, old, rid),
+        )
+        await cache._db.commit()
+        stats = await env["reconciler"].reconcile_once()
+
+        assert stats["timed_out"] == 1
+        assert (await _row(env, rid))["status"] == "failed"
+        src = await cache.find_active_move_for_original(original)
+        assert src["id"] == src_id
+        assert src["status"] == "completed"
+
+    async def test_late_completion_after_timeout_reconciles(self, env):
+        base, spool, cache, scanner = (
+            env["base"], env["spool"], env["cache"], env["scanner"]
+        )
+        rid = "4" * 32
+        original = str(base / "img.jpg")
+        expected = str(base / "_Junk" / "img.jpg")
+        await cache.record_file_move(
+            original, expected, "junk", request_id=rid, status="pending"
+        )
+        old = int(time.time()) - 48 * 3600
+        await cache._db.execute(
+            "UPDATE move_history SET moved_at = ?, updated_at = ? WHERE request_id = ?",
+            (old, old, rid),
+        )
+        await cache._db.commit()
+        await env["reconciler"].reconcile_once()
+        assert (await _row(env, rid))["status"] == "failed"
+        assert scanner.scanned == [original]
+
+        # Timeout rescan brought the file back into the index; the late result
+        # reports the move happened after all → index entry must be removed again.
+        await cache.add_file(_file_data(original))
+        _write_result(spool, "done", rid, "junk", "completed", dest_path="_Junk/img.jpg")
+        await env["reconciler"].reconcile_once()
+
+        row = await _row(env, rid)
+        assert row["status"] == "completed"
+        assert row["error"] is None
+        assert await cache.get_file_by_path(original) is None
+
+
+async def _insert_move(cache, original, new_path, reason, status):
+    await cache.record_file_move(original, new_path, reason, status=status)
+    rows = await cache._db.execute_fetchall("SELECT id FROM move_history ORDER BY id DESC LIMIT 1")
+    return rows[0][0]
+
+
+# ─── cancel race + restore ordering ──────────────────────────────────────────
+
+
+class TestRestoreOrdering:
+    async def test_cancel_race_enqueues_inverse_restore(self, env):
+        base, spool, cache, scanner = (
+            env["base"], env["spool"], env["cache"], env["scanner"]
+        )
+        rid = "5" * 32
+        original = str(base / "img.jpg")
+        junk = base / "_Junk" / "img.jpg"
+        junk.parent.mkdir(parents=True)
+        junk.write_text("moved by helper")
+
+        await cache.add_file(_file_data(original))
+        await cache.record_file_move(
+            original, str(junk), "junk", request_id=rid, status="pending"
+        )
+        # User cancelled while the move was still pending (restore handler path)
+        await cache.update_move_status("cancelled", request_id=rid)
+        await cache.mark_move_restored(
+            (await _row(env, rid))["id"]
+        )
+        await cache.add_file(_file_data(original))  # handler rescans original path
+
+        _write_result(spool, "done", rid, "junk", "completed", dest_path="_Junk/img.jpg")
+        stats = await env["reconciler"].reconcile_once()
+
+        assert stats["completed"] == 1
+        assert stats["inverse_restores"] == 1
+        row = await _row(env, rid)
+        assert row["status"] == "completed"
+        assert await cache.get_file_by_path(original) is None
+
+        # Inverse restore request was written to the spool
+        inbox = _inbox_requests(spool)
+        assert len(inbox) == 1
+        restore_payload = json.loads((spool / "inbox" / inbox[0]).read_text())
+        assert restore_payload["op"] == "restore"
+        assert restore_payload["path"] == "_Junk/img.jpg"
+        assert restore_payload["restore_target"] == "img.jpg"
+        restore_rid = restore_payload["request_id"]
+
+        restore_row = await _row(env, restore_rid)
+        assert restore_row["move_reason"] == "restore"
+        assert restore_row["status"] == "restore_pending"
+
+        # Helper completes the inverse restore
+        _write_result(spool, "done", restore_rid, "restore", "completed", dest_path="img.jpg")
+        stats2 = await env["reconciler"].reconcile_once()
+
+        assert stats2["completed"] == 1
+        assert (await _row(env, restore_rid))["status"] == "completed"
+        assert original in scanner.scanned
+
+    async def test_restore_after_completed_move(self, env):
+        base, spool, cache, scanner = (
+            env["base"], env["spool"], env["cache"], env["scanner"]
+        )
+        rid = "6" * 32
+        original = str(base / "img.jpg")
+        junk = str(base / "_Junk" / "img.jpg")
+        await cache.record_file_move(
+            original, junk, "junk", request_id=rid, status="pending"
+        )
+
+        # 1. Helper completes the junk move
+        _write_result(spool, "done", rid, "junk", "completed", dest_path="_Junk/img.jpg")
+        await env["reconciler"].reconcile_once()
+        row = await _row(env, rid)
+        assert row["status"] == "completed"
+        assert row["restored"] == 0
+
+        # 2. Restore service enqueues a restore (simulated handler actions)
+        restore_rid = "7" * 32
+        await cache.record_file_move(
+            original, original, "restore", request_id=restore_rid, status="restore_pending"
+        )
+        await cache.update_move_status("restore_pending", move_id=row["id"])
+
+        # 3. Helper completes the restore
+        _write_result(spool, "done", restore_rid, "restore", "completed", dest_path="img.jpg")
+        stats = await env["reconciler"].reconcile_once()
+
+        assert stats["completed"] == 1
+        assert (await _row(env, restore_rid))["status"] == "completed"
+        source = (await cache._db.execute_fetchall(
+            "SELECT restored, status FROM move_history WHERE request_id = ?", (rid,)
+        ))[0]
+        assert tuple(source) == (1, "restored")
+        assert scanner.scanned == [original]
+
+    async def test_restore_failure_unblocks_source(self, env):
+        base, spool, cache = env["base"], env["spool"], env["cache"]
+        original = str(base / "img.jpg")
+        junk = str(base / "_Junk" / "img.jpg")
+        await cache.record_file_move(
+            original, junk, "junk", request_id="8" * 32, status="completed"
+        )
+        source_id = (await cache._db.execute_fetchall(
+            "SELECT id FROM move_history ORDER BY id DESC LIMIT 1"
+        ))[0][0]
+        restore_rid = "9" * 32
+        await cache.record_file_move(
+            original, original, "restore", request_id=restore_rid, status="restore_pending"
+        )
+        await cache.update_move_status("restore_pending", move_id=source_id)
+
+        _write_result(spool, "failed", restore_rid, "restore", "failed", error="dest_exists")
+        stats = await env["reconciler"].reconcile_once()
+
+        assert stats["failed"] == 1
+        restore_row = await _row(env, restore_rid)
+        assert restore_row["status"] == "failed"
+        assert restore_row["error"] == "dest_exists"
+        source = await cache.find_active_move_for_original(original)
+        assert source["status"] == "completed"
+
+
+# ─── heartbeat ───────────────────────────────────────────────────────────────
+
+
+class TestHeartbeat:
+    async def test_missing_heartbeat_is_stale(self, env):
+        reconciler = env["reconciler"]
+        await reconciler.reconcile_once()
+        assert reconciler.helper_last_seen is None
+        assert reconciler.helper_stale is True
+
+    async def test_recent_heartbeat_is_fresh(self, env):
+        spool_root, reconciler = env["spool_root"], env["reconciler"]
+        hb = spool_root / "_state" / "heartbeat.json"
+        hb.write_text(json.dumps({"pid": 123, "last_run_at": "now"}), encoding="utf-8")
+        await reconciler.reconcile_once()
+        assert reconciler.helper_last_seen is not None
+        assert reconciler.helper_stale is False
+
+    async def test_old_heartbeat_is_stale(self, env):
+        spool_root, reconciler = env["spool_root"], env["reconciler"]
+        hb = spool_root / "_state" / "heartbeat.json"
+        hb.write_text(json.dumps({"pid": 123}), encoding="utf-8")
+        old = time.time() - 3600
+        os.utime(hb, (old, old))
+        await reconciler.reconcile_once()
+        assert reconciler.helper_stale is True
+
+
+# ─── shared spool root isolation ─────────────────────────────────────────────
+
+
+class TestSharedSpoolRoot:
+    async def test_second_instance_ignores_other_instances_results(self, tmp_path):
+        """Two Media Index instances sharing a spool root must not touch each other's results."""
+        base = tmp_path / "media"
+        base.mkdir()
+        spool_root = tmp_path / "spool"
+        for inst in ("inst_a", "inst_b"):
+            for d in ("inbox", "done", "failed", "cancelled"):
+                (spool_root / inst / d).mkdir(parents=True)
+        (spool_root / "_state").mkdir(parents=True)
+
+        hass = _FakeHass()
+        cache_a = CacheManager(str(tmp_path / "a.db"))
+        cache_b = CacheManager(str(tmp_path / "b.db"))
+        assert await cache_a.async_setup() and await cache_b.async_setup()
+        try:
+            original_a = str(base / "a.jpg")
+            original_b = str(base / "b.jpg")
+            mover_a = SpoolMover(hass, str(base), str(spool_root), "inst_a", cache_manager=cache_a, max_pending=100)
+            mover_b = SpoolMover(hass, str(base), str(spool_root), "inst_b", cache_manager=cache_b, max_pending=100)
+            scanner_a, scanner_b = _FakeScanner(), _FakeScanner()
+            rec_a = SpoolReconciler(hass, mover_a, cache_a, scanner_a, str(base), str(spool_root), "inst_a")
+            rec_b = SpoolReconciler(hass, mover_b, cache_b, scanner_b, str(base), str(spool_root), "inst_b")
+
+            rid_a = "a" * 32
+            rid_b = "b" * 32
+            await cache_a.record_file_move(original_a, str(base / "_Junk" / "a.jpg"), "junk", request_id=rid_a, status="pending")
+            await cache_b.record_file_move(original_b, str(base / "_Junk" / "b.jpg"), "junk", request_id=rid_b, status="pending")
+
+            # Result for instance A lands in A's done folder only
+            _write_result(spool_root / "inst_a", "done", rid_a, "junk", "completed", dest_path="_Junk/a.jpg")
+
+            # Instance B reconciler must leave A's result untouched
+            stats_b = await rec_b.reconcile_once()
+            assert stats_b["completed"] == 0
+            assert (spool_root / "inst_a" / "done" / f"{rid_a}.json").exists()
+            assert (await cache_a.get_move_by_request_id(rid_a))["status"] == "pending"
+
+            # Instance A processes its own result
+            stats_a = await rec_a.reconcile_once()
+            assert stats_a["completed"] == 1
+            assert (await cache_a.get_move_by_request_id(rid_a))["status"] == "completed"
+            assert (await cache_b.get_move_by_request_id(rid_b))["status"] == "pending"
+            assert not (spool_root / "inst_a" / "done" / f"{rid_a}.json").exists()
+        finally:
+            await cache_a.close()
+            await cache_b.close()

@@ -248,6 +248,18 @@ class MediaScanner:
                     # Fallback for testing without hass
                     media_files = self._walk_directory(scan_path, max_depth)
                 
+                # Skip files with queued spool moves (still on disk until the NAS
+                # helper runs, but logically deleted/edited already)
+                pending_paths = await self.cache.get_pending_move_paths()
+                if pending_paths:
+                    skipped_pending = [m for m in media_files if m['path'] in pending_paths]
+                    if skipped_pending:
+                        _LOGGER.debug(
+                            "Skipping %d file(s) with pending move requests",
+                            len(skipped_pending),
+                        )
+                    media_files = [m for m in media_files if m['path'] not in pending_paths]
+
                 # Add files to cache
                 for metadata in media_files:
                     try:
@@ -468,6 +480,11 @@ class MediaScanner:
                 _LOGGER.debug("Not a media file: %s", file_path)
                 return False
             
+            # Skip files with a queued spool move (logically deleted/edited already)
+            if file_path in await self.cache.get_pending_move_paths():
+                _LOGGER.debug("Skipping scan of file with pending move request: %s", file_path)
+                return False
+
             # Get basic file metadata
             metadata = self._get_file_metadata(file_path)
             if not metadata:

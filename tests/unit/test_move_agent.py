@@ -1,0 +1,392 @@
+"""Unit tests for the NAS-side helper (NAS_utils/media_index_move_agent.py)."""
+
+import importlib.util
+import json
+import os
+import sys
+import time
+import types
+
+import pytest
+
+# The helper targets Linux (Synology); fcntl isn't available on Windows test hosts.
+try:
+    import fcntl  # noqa: F401
+except ImportError:
+    sys.modules["fcntl"] = types.ModuleType("fcntl")
+
+
+def _load_agent():
+    path = os.path.abspath(
+        os.path.join(os.path.dirname(__file__), "..", "..", "NAS_utils", "media_index_move_agent.py")
+    )
+    spec = importlib.util.spec_from_file_location("media_index_move_agent", path)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["media_index_move_agent"] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+_agent_mod = _load_agent()
+MoveAgent = _agent_mod.MoveAgent
+load_config = _agent_mod.load_config
+
+INSTANCE = "PhotoLibrary_01krscb3"
+MEDIA_ROOT_KEY = "/media/shareddata/TestPictures/PhotoLibrary"
+
+
+@pytest.fixture
+def env(tmp_path):
+    media = tmp_path / "nas_media"
+    media.mkdir()
+    spool = tmp_path / "spool"
+    instance_dir = spool / INSTANCE
+    (instance_dir / "inbox").mkdir(parents=True)
+    (instance_dir / "cancelled").mkdir(parents=True)
+    config = {
+        "spool_root": str(spool),
+        "media_roots": {MEDIA_ROOT_KEY: str(media)},
+        "allowed_extensions": _agent_mod.DEFAULT_MEDIA_EXTENSIONS,
+        "retention_days": 30,
+    }
+    return {
+        "media": media,
+        "spool": spool,
+        "instance_dir": instance_dir,
+        "config": config,
+        "agent": MoveAgent(config),
+    }
+
+
+def _write_media(path, content="data"):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content)
+    return path
+
+
+def _rid(ch="a"):
+    return ch * 32
+
+
+def _request_payload(request_id, op, path, media_root=MEDIA_ROOT_KEY, restore_target=None,
+                     version=2, instance=INSTANCE):
+    return {
+        "version": version,
+        "request_id": request_id,
+        "instance": instance,
+        "media_root": media_root,
+        "op": op,
+        "path": path,
+        "restore_target": restore_target,
+        "requested_at": "2026-12-19T18:00:00Z",
+        "source": "ha-media-index",
+    }
+
+
+def _symlink_or_skip(src, dst):
+    try:
+        os.symlink(src, dst)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks not permitted on this test host")
+
+
+def _enqueue(env, payload, subdir="inbox"):
+    request_id = payload.get("request_id") or "x"
+    directory = env["instance_dir"] / subdir
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / f"{request_id}.json"
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    return path
+
+
+def _result(env, request_id, subdir="done"):
+    path = env["instance_dir"] / subdir / f"{request_id}.json"
+    assert path.exists(), f"missing result {subdir}/{request_id}.json"
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+# ─── CLI ─────────────────────────────────────────────────────────────────────
+
+
+class TestCli:
+    def test_once_and_loop_are_mutually_exclusive(self):
+        with pytest.raises(SystemExit) as exc:
+            _agent_mod.main(["--config", "unused.json", "--loop", "--once"])
+        assert exc.value.code == 2
+
+
+# ─── load_config ─────────────────────────────────────────────────────────────
+
+
+class TestLoadConfig:
+    def test_missing_spool_root_raises(self, tmp_path):
+        cfg = tmp_path / "c.json"
+        cfg.write_text(json.dumps({"media_roots": {"/a": "/volume1/a"}}))
+        with pytest.raises(ValueError):
+            load_config(str(cfg))
+
+    def test_missing_media_roots_raises(self, tmp_path):
+        cfg = tmp_path / "c.json"
+        cfg.write_text(json.dumps({"spool_root": str(tmp_path)}))
+        with pytest.raises(ValueError):
+            load_config(str(cfg))
+
+    def test_valid_config_normalises_extensions(self, tmp_path):
+        cfg = tmp_path / "c.json"
+        cfg.write_text(json.dumps({
+            "spool_root": str(tmp_path / "spool"),
+            "media_roots": {"/media/x": "/volume1/x"},
+            "allowed_extensions": ["JPG", ".png"],
+            "retention_days": 10,
+        }))
+        loaded = load_config(str(cfg))
+        assert loaded["allowed_extensions"] == [".jpg", ".png"]
+        assert loaded["retention_days"] == 10.0
+
+
+# ─── happy paths ─────────────────────────────────────────────────────────────
+
+
+class TestJunkAndEdit:
+    def test_junk_moves_file_to_junk_folder(self, env):
+        media = env["media"]
+        src = _write_media(media / "2024" / "img.jpg")
+        _enqueue(env, _request_payload(_rid(), "junk", "2024/img.jpg"))
+
+        stats = env["agent"].run_once()
+
+        assert stats["completed"] == 1
+        assert not src.exists()
+        dest = media / "_Junk" / "img.jpg"
+        assert dest.exists()
+        result = _result(env, _rid())
+        assert result["status"] == "completed"
+        assert result["dest_path"] == "_Junk/img.jpg"
+        assert result["op"] == "junk"
+        assert result["helper_version"]
+        assert list((env["instance_dir"] / "inbox").glob("*.json")) == []
+        # Heartbeat written at spool root
+        hb = env["spool"] / "_state" / "heartbeat.json"
+        assert hb.exists()
+        assert json.loads(hb.read_text())["phase"] == "idle"
+
+    def test_junk_collision_suffix(self, env):
+        media = env["media"]
+        _write_media(media / "_Junk" / "img.jpg", "old")
+        _write_media(media / "_Junk" / "img_1.jpg", "older")
+        src = _write_media(media / "img.jpg", "new")
+        _enqueue(env, _request_payload(_rid(), "junk", "img.jpg"))
+        env["agent"].run_once()
+        assert not src.exists()
+        assert (media / "_Junk" / "img_2.jpg").read_text() == "new"
+        assert _result(env, _rid())["dest_path"] == "_Junk/img_2.jpg"
+
+    def test_edit_overwrites_existing(self, env):
+        media = env["media"]
+        existing = _write_media(media / "_Edit" / "img.jpg", "old")
+        src = _write_media(media / "img.jpg", "new")
+        _enqueue(env, _request_payload(_rid(), "edit", "img.jpg"))
+        env["agent"].run_once()
+        assert not src.exists()
+        assert existing.read_text() == "new"
+        assert _result(env, _rid())["dest_path"] == "_Edit/img.jpg"
+
+    def test_junk_of_quarantined_file_rejected(self, env):
+        media = env["media"]
+        _write_media(media / "_Junk" / "img.jpg")
+        _enqueue(env, _request_payload(_rid(), "junk", "_Junk/img.jpg"))
+        env["agent"].run_once()
+        assert _result(env, _rid(), "failed")["error"] == "already_quarantined"
+
+    def test_multiple_instances_processed_separately(self, env):
+        media = env["media"]
+        other_dir = env["spool"] / "OtherInstance_12345678"
+        (other_dir / "inbox").mkdir(parents=True)
+        _write_media(media / "a.jpg")
+        _write_media(media / "b.jpg")
+        _enqueue(env, _request_payload(_rid("a"), "junk", "a.jpg"))
+        payload_b = _request_payload(_rid("b"), "junk", "b.jpg", instance="OtherInstance_12345678")
+        (other_dir / "inbox" / f"{_rid('b')}.json").write_text(json.dumps(payload_b))
+        stats = env["agent"].run_once()
+        assert stats["completed"] == 2
+        assert _result(env, _rid("a"))["status"] == "completed"
+        res_b = json.loads((other_dir / "done" / f"{_rid('b')}.json").read_text())
+        assert res_b["status"] == "completed"
+
+
+class TestRestore:
+    def test_restore_moves_back_and_creates_parents(self, env):
+        media = env["media"]
+        quarantined = _write_media(media / "_Junk" / "img.jpg")
+        _enqueue(env, _request_payload(_rid(), "restore", "_Junk/img.jpg", restore_target="2024/06/img.jpg"))
+        env["agent"].run_once()
+        dest = media / "2024" / "06" / "img.jpg"
+        assert not quarantined.exists()
+        assert dest.exists()
+        result = _result(env, _rid())
+        assert result["status"] == "completed"
+        assert result["dest_path"] == "2024/06/img.jpg"
+
+    def test_restore_destination_exists_fails(self, env):
+        media = env["media"]
+        _write_media(media / "_Junk" / "img.jpg")
+        _write_media(media / "img.jpg", "current")
+        _enqueue(env, _request_payload(_rid(), "restore", "_Junk/img.jpg", restore_target="img.jpg"))
+        env["agent"].run_once()
+        assert _result(env, _rid(), "failed")["error"] == "dest_exists"
+        assert (media / "img.jpg").read_text() == "current"
+
+    def test_restore_source_not_in_quarantine_fails(self, env):
+        media = env["media"]
+        _write_media(media / "img.jpg")
+        _enqueue(env, _request_payload(_rid(), "restore", "img.jpg", restore_target="x/img.jpg"))
+        env["agent"].run_once()
+        assert _result(env, _rid(), "failed")["error"] == "not_quarantined"
+
+    def test_restore_target_inside_quarantine_rejected(self, env):
+        media = env["media"]
+        _write_media(media / "_Junk" / "img.jpg")
+        _enqueue(env, _request_payload(_rid(), "restore", "_Junk/img.jpg", restore_target="_Junk/img.jpg"))
+        env["agent"].run_once()
+        assert _result(env, _rid(), "failed")["error"] == "invalid_restore_target"
+
+
+# ─── validation / rejection ──────────────────────────────────────────────────
+
+
+class TestValidation:
+    def test_path_traversal_rejected(self, env):
+        media = env["media"]
+        outside = _write_media(env["spool"].parent / "outside.jpg")
+        _enqueue(env, _request_payload(_rid(), "junk", "../outside.jpg"))
+        env["agent"].run_once()
+        assert _result(env, _rid(), "failed")["error"] == "invalid_path"
+        assert outside.exists()
+
+    def test_absolute_path_rejected(self, env):
+        _enqueue(env, _request_payload(_rid(), "junk", "/etc/passwd"))
+        env["agent"].run_once()
+        assert _result(env, _rid(), "failed")["error"] == "invalid_path"
+
+    def test_backslash_path_rejected(self, env):
+        _enqueue(env, _request_payload(_rid(), "junk", "a\\b.jpg"))
+        env["agent"].run_once()
+        assert _result(env, _rid(), "failed")["error"] == "invalid_path"
+
+    def test_symlink_source_rejected(self, env):
+        media = env["media"]
+        real = _write_media(media / "real.jpg")
+        _symlink_or_skip(real, media / "link.jpg")
+        _enqueue(env, _request_payload(_rid(), "junk", "link.jpg"))
+        env["agent"].run_once()
+        assert _result(env, _rid(), "failed")["error"] == "symlink_rejected"
+        assert real.exists()
+
+    def test_symlinked_parent_escaping_root_rejected(self, env, tmp_path):
+        media = env["media"]
+        outside_dir = tmp_path / "outside"
+        outside_dir.mkdir()
+        outside_file = _write_media(outside_dir / "img.jpg")
+        _symlink_or_skip(outside_dir, media / "linkdir")
+        _enqueue(env, _request_payload(_rid(), "junk", "linkdir/img.jpg"))
+        env["agent"].run_once()
+        assert _result(env, _rid(), "failed")["error"] == "path_outside_root"
+        assert outside_file.exists()
+
+    def test_missing_source_fails(self, env):
+        _enqueue(env, _request_payload(_rid(), "junk", "missing.jpg"))
+        env["agent"].run_once()
+        assert _result(env, _rid(), "failed")["error"] == "not_found"
+
+    def test_unsupported_media_root(self, env):
+        _write_media(env["media"] / "img.jpg")
+        _enqueue(env, _request_payload(_rid(), "junk", "img.jpg", media_root="/media/unknown"))
+        env["agent"].run_once()
+        assert _result(env, _rid(), "failed")["error"] == "unsupported_media_root"
+        assert (env["media"] / "img.jpg").exists()
+
+    def test_unsupported_version(self, env):
+        _write_media(env["media"] / "img.jpg")
+        _enqueue(env, _request_payload(_rid(), "junk", "img.jpg", version=1))
+        env["agent"].run_once()
+        assert _result(env, _rid(), "failed")["error"] == "unsupported_version"
+
+    def test_request_id_mismatch_filename(self, env):
+        _write_media(env["media"] / "img.jpg")
+        payload = _request_payload(_rid("b"), "junk", "img.jpg")
+        _enqueue(env, payload, )  # written under _rid("b") by default; now rename to callers id
+        # Put a payload with mismatching id under a valid filename
+        (env["instance_dir"] / "inbox" / f"{_rid('b')}.json").unlink()
+        (env["instance_dir"] / "inbox" / f"{_rid('a')}.json").write_text(json.dumps(payload))
+        env["agent"].run_once()
+        assert _result(env, _rid("a"), "failed")["error"] == "invalid_request_id"
+
+    def test_instance_mismatch(self, env):
+        _write_media(env["media"] / "img.jpg")
+        _enqueue(env, _request_payload(_rid(), "junk", "img.jpg", instance="Other_12345678"))
+        env["agent"].run_once()
+        assert _result(env, _rid(), "failed")["error"] == "instance_mismatch"
+
+    def test_unsupported_op(self, env):
+        _write_media(env["media"] / "img.jpg")
+        _enqueue(env, _request_payload(_rid(), "rename", "img.jpg"))
+        env["agent"].run_once()
+        assert _result(env, _rid(), "failed")["error"] == "unsupported_op"
+
+    def test_unsupported_extension(self, env):
+        media = env["media"]
+        _write_media(media / "notes.txt")
+        env["agent"].allowed_extensions = {".jpg"}
+        _enqueue(env, _request_payload(_rid(), "junk", "notes.txt"))
+        env["agent"].run_once()
+        assert _result(env, _rid(), "failed")["error"] == "unsupported_extension"
+        assert (media / "notes.txt").exists()
+
+    def test_malformed_json_writes_failed_result(self, env):
+        (env["instance_dir"] / "inbox" / f"{_rid()}.json").write_text("{not json", encoding="utf-8")
+        env["agent"].run_once()
+        assert _result(env, _rid(), "failed")["error"] == "invalid_json"
+
+    def test_non_json_and_tmp_files_ignored(self, env):
+        inbox = env["instance_dir"] / "inbox"
+        (inbox / "foo.json.tmp").write_text("{}")
+        (inbox / "readme.txt").write_text("x")
+        stats = env["agent"].run_once()
+        assert stats["processed"] == 0
+        assert (inbox / "readme.txt").exists()
+
+
+# ─── cancel / recovery / retention ───────────────────────────────────────────
+
+
+class TestCancelRecoveryRetention:
+    def test_cancel_marker_skips_move(self, env):
+        media = env["media"]
+        src = _write_media(media / "img.jpg")
+        _enqueue(env, _request_payload(_rid(), "junk", "img.jpg"))
+        (env["instance_dir"] / "cancelled" / f"{_rid()}.cancel").write_text("now")
+        stats = env["agent"].run_once()
+        assert stats["cancelled"] == 1
+        assert src.exists()
+        assert _result(env, _rid())["status"] == "cancelled"
+
+    def test_processing_leftover_is_recovered(self, env):
+        media = env["media"]
+        src = _write_media(media / "img.jpg")
+        _enqueue(env, _request_payload(_rid(), "junk", "img.jpg"), subdir="processing")
+        stats = env["agent"].run_once()
+        assert stats["completed"] == 1
+        assert not src.exists()
+        assert (media / "_Junk" / "img.jpg").exists()
+
+    def test_old_results_pruned(self, env):
+        media = env["media"]
+        _write_media(media / "img.jpg")
+        _enqueue(env, _request_payload(_rid(), "junk", "img.jpg"))
+        env["agent"].run_once()
+        done_file = env["instance_dir"] / "done" / f"{_rid()}.json"
+        old = time.time() - 40 * 86400
+        os.utime(done_file, (old, old))
+        stats = env["agent"].run_once()
+        assert stats["pruned"] == 1
+        assert not done_file.exists()
