@@ -228,17 +228,22 @@ class MediaIndexConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 class MediaIndexOptionsFlow(config_entries.OptionsFlow):
     """Handle options flow for Media Index."""
 
-    async def _count_outstanding_moves(self) -> int:
-        """Count move requests (and restore sources) still awaiting a helper result."""
+    async def _count_outstanding_moves(self) -> int | None:
+        """Count request rows still awaiting a helper outcome.
+
+        Returns None when the queue state cannot be determined (integration not
+        loaded or database error) so callers can refuse risky backend changes
+        instead of treating an unknown state as empty.
+        """
         instance = self.hass.data.get(DOMAIN, {}).get(self.config_entry.entry_id) or {}
         cache_manager = instance.get("cache_manager")
         if cache_manager is None:
-            return 0
+            return None
         try:
             return await cache_manager.count_outstanding_moves()
-        except Exception as err:  # noqa: BLE001 - do not block the options UI
+        except Exception as err:  # noqa: BLE001 - reported on the form
             _LOGGER.warning("Could not check outstanding moves: %s", err)
-            return 0
+            return None
 
     async def async_step_init(
         self, user_input: dict[str, Any] | None = None
@@ -272,11 +277,11 @@ class MediaIndexOptionsFlow(config_entries.OptionsFlow):
             if backend_changed:
                 # Switching backends or relocating the spool while requests are in
                 # flight would strand them (no reconciler / results left behind).
+                field = CONF_SPOOL_FOLDER if move_mode == saved_move_mode else CONF_MOVE_MODE
                 outstanding = await self._count_outstanding_moves()
-                if outstanding:
-                    field = (
-                        CONF_SPOOL_FOLDER if move_mode == saved_move_mode else CONF_MOVE_MODE
-                    )
+                if outstanding is None:
+                    errors[field] = "move_status_unavailable"
+                elif outstanding:
                     errors[field] = "move_settings_busy"
 
             if move_mode == MOVE_MODE_SPOOL and CONF_SPOOL_FOLDER not in errors:

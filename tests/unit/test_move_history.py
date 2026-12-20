@@ -244,15 +244,45 @@ class TestPendingCountsAndSweep:
         assert [r["move_reason"] for r in stale] == ["restore"]
         assert stale[0]["id"] != source_id
 
-    async def test_count_outstanding_moves_counts_requests_and_sources(self, cache):
+    async def test_count_outstanding_moves_counts_unsettled_requests(self, cache):
         source_id = await _insert(cache, "/media/a.jpg", "/media/_Junk/a.jpg", "junk", "restore_pending")
         await cache.record_file_move(
             "/media/a.jpg", "/media/a.jpg", "restore",
             request_id="1" * 32, status=MOVE_STATUS_RESTORE_PENDING,
             source_move_id=source_id,
         )
+        # Direct-mode row (no request id) is never outstanding
         await cache.record_file_move("/media/b.jpg", "/media/_Junk/b.jpg", "junk")
+        # A locally cancelled request that the helper has not answered yet is still
+        # outstanding: it may still execute from the old spool later.
+        await cache.record_file_move(
+            "/media/c.jpg", "/media/_Junk/c.jpg", "junk",
+            request_id="2" * 32, status=MOVE_STATUS_CANCELLED,
+        )
+        # A settled (helper-acknowledged) request is not outstanding
+        await cache.record_file_move(
+            "/media/d.jpg", "/media/_Junk/d.jpg", "junk",
+            request_id="3" * 32, status=MOVE_STATUS_COMPLETED, settled=1,
+        )
         assert await cache.count_outstanding_moves() == 2
+
+        assert await cache.mark_move_settled(request_id="2" * 32)
+        assert await cache.count_outstanding_moves() == 1
+
+    async def test_settled_defaults_and_update(self, cache):
+        await cache.record_file_move(
+            "/media/a.jpg", "/media/_Junk/a.jpg", "junk", request_id="1" * 32, status="pending"
+        )
+        row = await cache.get_move_by_request_id("1" * 32)
+        assert row["settled"] == 0
+        await cache.update_move_status(MOVE_STATUS_COMPLETED, request_id="1" * 32, settled=True)
+        assert (await cache.get_move_by_request_id("1" * 32))["settled"] == 1
+        # Direct-mode rows start settled
+        await cache.record_file_move("/media/b.jpg", "/media/_Junk/b.jpg", "junk")
+        rows = await cache._db.execute_fetchall(
+            "SELECT settled FROM move_history WHERE original_path = '/media/b.jpg'"
+        )
+        assert rows[0][0] == 1
 
     async def test_record_and_get_source_move_id(self, cache):
         source_id = await _insert(cache, "/media/a.jpg", "/media/_Junk/a.jpg", "junk", "completed")
@@ -325,3 +355,84 @@ def _file_data(path, size=100):
         "modified_time": "2024-01-01T00:00:00",
         "created_time": "2024-01-01T00:00:00",
     }
+
+
+# ─── rollback snapshot / restore claims / rate-row exclusion ─────────────────
+
+
+class TestSnapshotAndClaims:
+    async def test_snapshot_roundtrip_preserves_db_only_metadata(self, cache):
+        await cache.add_file(_file_data("/media/a.jpg"))
+        await cache.update_favorite("/media/a.jpg", True)
+        file_id = (await cache.get_file_by_path("/media/a.jpg"))["id"]
+        await cache._db.execute(
+            "INSERT INTO exif_data (file_id, camera_make) VALUES (?, 'testcam')", (file_id,)
+        )
+        await cache._db.execute(
+            "UPDATE exif_data SET burst_id = 'b-1', burst_favorites = '[\"/media/a.jpg\"]', "
+            "burst_count = 2 WHERE file_id = ?",
+            (file_id,),
+        )
+        await cache._db.commit()
+
+        snapshot = await cache.get_file_snapshot("/media/a.jpg")
+        assert snapshot["media"]["is_favorited"] == 1
+        assert snapshot["exif"]["burst_id"] == "b-1"
+
+        assert await cache.delete_file("/media/a.jpg")
+        assert await cache.get_file_by_path("/media/a.jpg") is None
+
+        assert await cache.restore_file_snapshot(snapshot)
+        row = await cache.get_file_by_path("/media/a.jpg")
+        assert row["is_favorited"] == 1
+        assert row["rating"] == 5
+        exif = await cache.get_exif_by_file_id(row["id"])
+        assert exif["burst_id"] == "b-1"
+        assert exif["burst_favorites"] == '["/media/a.jpg"]'
+        assert exif["burst_count"] == 2
+
+    async def test_snapshot_missing_path_returns_none(self, cache):
+        assert await cache.get_file_snapshot("/media/nope.jpg") is None
+        assert await cache.restore_file_snapshot({}) is False
+
+    async def test_claim_and_release_restore(self, cache):
+        source_id = await _insert(cache, "/media/a.jpg", "/media/_Junk/a.jpg", "junk", "completed")
+        assert await cache.claim_move_for_restore(source_id) is True
+        assert (await cache.get_move_by_id(source_id))["status"] == "restore_pending"
+        # A second claim fails
+        assert await cache.claim_move_for_restore(source_id) is False
+        assert await cache.release_restore_claim(source_id, "completed") is True
+        assert (await cache.get_move_by_id(source_id))["status"] == "completed"
+        # Releasing an already-clear claim is a no-op
+        assert await cache.release_restore_claim(source_id, "completed") is False
+
+    async def test_clear_failed_restore_refuses_inflight_rows(self, cache):
+        pending_id = await _insert(cache, "/media/a.jpg", "/media/_Junk/a.jpg", "junk", "pending")
+        restore_id = await _insert(cache, "/media/b.jpg", "/media/_Junk/b.jpg", "junk", "restore_pending")
+        failed_id = await _insert(cache, "/media/c.jpg", "/media/_Junk/c.jpg", "junk", "failed")
+        assert await cache.clear_failed_restore(pending_id) is False
+        assert await cache.clear_failed_restore(restore_id) is False
+        assert await cache.clear_failed_restore(failed_id) is True
+        assert (await cache.get_move_by_id(failed_id))["restored"] == 1
+        assert (await cache.get_move_by_id(pending_id))["restored"] == 0
+
+    async def test_rate_rows_excluded_from_move_queues_and_restores(self, cache):
+        await cache.record_file_move(
+            "/media/a.jpg", "/media/a.jpg", "rate",
+            request_id="9" * 32, status=MOVE_STATUS_PENDING,
+        )
+        await cache.add_file(_file_data("/media/a.jpg"))
+        # Pending rate request does not count as a move, block scans or rescan inserts
+        assert await cache.count_pending_moves() == 0
+        assert await cache.get_pending_move_paths() == set()
+        assert await cache.get_pending_restores("_Junk") == []
+        assert await cache.add_file(_file_data("/media/a.jpg")) > 0
+        # But it is an outstanding helper request
+        assert await cache.count_outstanding_moves() == 1
+
+    async def test_failed_rate_rows_not_counted_as_failed_moves(self, cache):
+        await cache.record_file_move(
+            "/media/a.jpg", "/media/a.jpg", "rate",
+            request_id="9" * 32, status=MOVE_STATUS_FAILED,
+        )
+        assert await cache.count_failed_moves() == 0

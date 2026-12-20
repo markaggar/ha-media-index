@@ -20,6 +20,20 @@ MOVE_STATUS_CANCELLED = "cancelled"
 MOVE_STATUS_RESTORED = "restored"
 MOVE_STATUS_RESTORE_PENDING = "restore_pending"
 
+# Column whitelists for the move_history rollback snapshot (see get_file_snapshot)
+_MEDIA_SNAPSHOT_COLUMNS = (
+    "path", "filename", "folder", "file_type", "file_size", "modified_time",
+    "created_time", "duration", "width", "height", "orientation", "last_scanned",
+    "is_favorited", "rating", "rated_at",
+)
+_EXIF_SNAPSHOT_COLUMNS = (
+    "camera_make", "camera_model", "date_taken", "latitude", "longitude", "altitude",
+    "location_name", "location_city", "location_state", "location_country", "rating",
+    "is_favorited", "iso", "aperture", "shutter_speed", "focal_length",
+    "focal_length_35mm", "exposure_compensation", "metering_mode", "white_balance",
+    "flash", "burst_id", "burst_favorites", "burst_count",
+)
+
 class CacheManager:
     """Manage SQLite cache for media files."""
     
@@ -217,7 +231,9 @@ class CacheManager:
                 status TEXT,
                 error TEXT,
                 updated_at INTEGER,
-                source_move_id INTEGER
+                source_move_id INTEGER,
+                snapshot_json TEXT,
+                settled INTEGER DEFAULT 0
             )
         """)
         
@@ -330,6 +346,8 @@ class CacheManager:
             "error": "TEXT",
             "updated_at": "INTEGER",
             "source_move_id": "INTEGER",
+            "snapshot_json": "TEXT",
+            "settled": "INTEGER",
         }
         move_allowed_col_names = set(move_new_columns.keys())
         move_allowed_col_types = {"TEXT", "INTEGER"}
@@ -344,9 +362,22 @@ class CacheManager:
         await self._db.execute(
             "UPDATE move_history SET status = 'completed' WHERE status IS NULL"
         )
+        # 'settled' means no helper outcome is outstanding for the request row.
+        # Legacy rows without an unsettled status (or no request id) are settled.
+        await self._db.execute(
+            "UPDATE move_history SET settled = 0 WHERE settled IS NULL"
+        )
+        await self._db.execute(
+            "UPDATE move_history SET settled = 1 WHERE settled = 0 "
+            "AND (request_id IS NULL OR status IN ('completed', 'restored', 'cancelled', 'failed'))"
+        )
         await self._db.execute("""
             CREATE UNIQUE INDEX IF NOT EXISTS idx_move_history_request_id
             ON move_history(request_id)
+        """)
+        await self._db.execute("""
+            CREATE INDEX IF NOT EXISTS idx_move_history_original_status
+            ON move_history(original_path, status)
         """)
 
         await self._db.commit()
@@ -552,6 +583,7 @@ class CacheManager:
             WHERE NOT EXISTS (
                 SELECT 1 FROM move_history
                 WHERE original_path = ? AND status = 'pending'
+                  AND (move_reason IS NULL OR move_reason != 'rate')
             )
             ON CONFLICT(path) DO UPDATE SET
                 filename = excluded.filename,
@@ -2624,27 +2656,37 @@ class CacheManager:
         status: str = MOVE_STATUS_COMPLETED,
         error: str = None,
         source_move_id: int = None,
+        snapshot_json: str = None,
+        settled: int = None,
     ) -> None:
         """Record a file move (or queued move request) to move_history table.
 
         Args:
             original_path: Original file path
             new_path: New file path (for queued moves: expected destination)
-            reason: Reason for move (e.g., "edit", "junk", "restore")
+            reason: Reason for move (e.g., "edit", "junk", "restore", "rate")
             request_id: Spool request id (spool mode only; None in direct mode)
             status: Move status (see MOVE_STATUS_* constants)
             error: Error message when status is failed
             source_move_id: For restore requests, the id of the junk/edit row being restored
+            snapshot_json: JSON snapshot of the indexed DB rows for rollback on failure
+            settled: 1 when no helper outcome is outstanding (default: request_id is None)
         """
         import time
-        
+
+        if settled is None:
+            settled = 1 if request_id is None else 0
         now = int(time.time())
         await self._db.execute(
             """INSERT INTO move_history 
                (original_path, new_path, moved_at, move_reason, restored,
-                request_id, status, error, updated_at, source_move_id)
-               VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, ?)""",
-            (original_path, new_path, now, reason, request_id, status, error, now, source_move_id)
+                request_id, status, error, updated_at, source_move_id,
+                snapshot_json, settled)
+               VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                original_path, new_path, now, reason, request_id, status, error, now,
+                source_move_id, snapshot_json, settled,
+            )
         )
         await self._db.commit()
         _LOGGER.debug(
@@ -2661,21 +2703,23 @@ class CacheManager:
         Returns:
             List of move history records that haven't been restored
         """
-        # Exclude in-flight restore rows, cancelled/failed moves, and restore rows
-        # themselves (restore rows point at the original location, not a folder).
+        # Exclude in-flight restore rows, cancelled/failed moves, and restore/rate
+        # rows themselves (restore rows point at the original location, not a folder).
         base_where = (
             "restored = 0 "
             "AND (status IS NULL OR status NOT IN ('restore_pending', 'cancelled', 'failed')) "
-            "AND (move_reason IS NULL OR move_reason != 'restore')"
+            "AND (move_reason IS NULL OR move_reason NOT IN ('restore', 'rate'))"
         )
         if folder_path:
-            query = f"""SELECT id, original_path, new_path, moved_at, move_reason, request_id, status
+            query = f"""SELECT id, original_path, new_path, moved_at, move_reason, request_id, status,
+                               snapshot_json
                       FROM move_history 
                       WHERE {base_where} AND new_path LIKE ?
                       ORDER BY moved_at DESC"""
             params = (f"%{folder_path}%",)
         else:
-            query = f"""SELECT id, original_path, new_path, moved_at, move_reason, request_id, status
+            query = f"""SELECT id, original_path, new_path, moved_at, move_reason, request_id, status,
+                               snapshot_json
                       FROM move_history 
                       WHERE {base_where}
                       ORDER BY moved_at DESC"""
@@ -2693,6 +2737,7 @@ class CacheManager:
                 "move_reason": row[4],
                 "request_id": row[5],
                 "status": row[6],
+                "snapshot_json": row[7],
             }
             for row in rows
         ]
@@ -2705,8 +2750,9 @@ class CacheManager:
         request_id: str = None,
         new_path: str = None,
         error: Any = _UNSET,
+        settled: bool = None,
     ) -> bool:
-        """Update the status (and optionally path/error) of a move_history row.
+        """Update the status (and optionally path/error/settled) of a move_history row.
 
         Args:
             status: New status value
@@ -2714,6 +2760,7 @@ class CacheManager:
             request_id: Target row request id (alternative to move_id)
             new_path: Optional replacement for new_path (helper-reported destination)
             error: New error text; pass None to clear; omit to leave unchanged
+            settled: True marks the row as having no outstanding helper outcome
 
         Returns:
             True if a row was updated
@@ -2731,6 +2778,9 @@ class CacheManager:
         if error is not _UNSET:
             set_clauses.append("error = ?")
             params.append(error)
+        if settled is not None:
+            set_clauses.append("settled = ?")
+            params.append(1 if settled else 0)
 
         where = "id = ?" if move_id is not None else "request_id = ?"
         params.append(move_id if move_id is not None else request_id)
@@ -2747,10 +2797,75 @@ class CacheManager:
         )
         return updated
 
+    async def mark_move_settled(
+        self, *, move_id: int = None, request_id: str = None, new_path: str = None
+    ) -> bool:
+        """Mark a row as having no outstanding helper outcome (status unchanged)."""
+        import time
+
+        if move_id is None and request_id is None:
+            raise ValueError("mark_move_settled requires move_id or request_id")
+        set_clauses = ["settled = 1", "updated_at = ?"]
+        params: list = [int(time.time())]
+        if new_path is not None:
+            set_clauses.append("new_path = ?")
+            params.append(new_path)
+        where = "id = ?" if move_id is not None else "request_id = ?"
+        params.append(move_id if move_id is not None else request_id)
+        cursor = await self._db.execute(
+            f"UPDATE move_history SET {', '.join(set_clauses)} WHERE {where}", params
+        )
+        await self._db.commit()
+        return cursor.rowcount > 0
+
+    async def claim_move_for_restore(self, move_id: int) -> bool:
+        """Atomically claim a completed junk/edit row for a restore request."""
+        import time
+
+        cursor = await self._db.execute(
+            """UPDATE move_history
+               SET status = 'restore_pending', updated_at = ?
+               WHERE id = ?
+                 AND restored = 0
+                 AND (status = 'completed' OR status IS NULL)""",
+            (int(time.time()), move_id),
+        )
+        await self._db.commit()
+        return cursor.rowcount > 0
+
+    async def release_restore_claim(self, move_id: int, status: str) -> bool:
+        """Return a claimed row to its previous status if it is still claimed."""
+        import time
+
+        cursor = await self._db.execute(
+            """UPDATE move_history
+               SET status = ?, updated_at = ?
+               WHERE id = ? AND status = 'restore_pending' AND restored = 0""",
+            (status, int(time.time()), move_id),
+        )
+        await self._db.commit()
+        return cursor.rowcount > 0
+
+    async def clear_failed_restore(self, move_id: int) -> bool:
+        """Mark a settled (not in-flight) row restored for clear_failed callers."""
+        import time
+
+        cursor = await self._db.execute(
+            """UPDATE move_history
+               SET restored = 1, restored_at = ?
+               WHERE id = ?
+                 AND (status IS NULL OR status NOT IN ('pending', 'restore_pending'))""",
+            (int(time.time()), move_id),
+        )
+        await self._db.commit()
+        return cursor.rowcount > 0
+
     async def get_pending_move_paths(self) -> set:
         """Return original paths of moves still waiting for the helper (status=pending)."""
         async with self._db.execute(
-            "SELECT original_path FROM move_history WHERE status = 'pending' AND restored = 0"
+            "SELECT original_path FROM move_history "
+            "WHERE status = 'pending' AND restored = 0 "
+            "AND (move_reason IS NULL OR move_reason != 'rate')"
         ) as cursor:
             rows = await cursor.fetchall()
         return {row[0] for row in rows}
@@ -2760,12 +2875,14 @@ class CacheManager:
 
         Counts junk/edit requests (status 'pending') and restore requests
         (status 'restore_pending', move_reason 'restore'). Source rows waiting on
-        a restore are excluded so nothing is double-counted.
+        a restore are excluded so nothing is double-counted; rate (rating write)
+        requests are not moves and do not count against the move queue.
         """
         query = (
             "SELECT COUNT(*) FROM move_history "
-            "WHERE (status = 'pending' "
-            "OR (status = 'restore_pending' AND move_reason = 'restore'))"
+            "WHERE ((status = 'pending' "
+            "        AND (move_reason IS NULL OR move_reason != 'rate')) "
+            "    OR (status = 'restore_pending' AND move_reason = 'restore'))"
         )
         params: tuple = ()
         if exclude_request_id is not None:
@@ -2776,20 +2893,24 @@ class CacheManager:
         return row[0] if row else 0
 
     async def count_outstanding_moves(self) -> int:
-        """Return rows still awaiting a helper result (requests and restore sources)."""
+        """Return request rows whose helper outcome has not been acknowledged yet.
+
+        Covers queued requests as well as locally cancelled or timed-out ones
+        that may still sit in the spool and execute later.
+        """
         async with self._db.execute(
             "SELECT COUNT(*) FROM move_history "
-            "WHERE status IN ('pending', 'restore_pending')"
+            "WHERE request_id IS NOT NULL AND COALESCE(settled, 0) = 0"
         ) as cursor:
             row = await cursor.fetchone()
         return row[0] if row else 0
 
     async def count_failed_moves(self) -> int:
-        """Return the number of failed move requests (restore failures excluded)."""
+        """Return the number of failed move requests (restore/rate rows excluded)."""
         async with self._db.execute(
             "SELECT COUNT(*) FROM move_history "
             "WHERE status = 'failed' AND restored = 0 "
-            "AND (move_reason IS NULL OR move_reason != 'restore')"
+            "AND (move_reason IS NULL OR move_reason NOT IN ('restore', 'rate'))"
         ) as cursor:
             row = await cursor.fetchone()
         return row[0] if row else 0
@@ -2810,13 +2931,16 @@ class CacheManager:
             "error": row[8],
             "updated_at": row[9],
             "source_move_id": row[10],
+            "snapshot_json": row[11],
+            "settled": row[12],
         }
 
     async def get_move_by_request_id(self, request_id: str) -> dict | None:
         """Return the move_history row for a spool request id, or None."""
         async with self._db.execute(
             """SELECT id, original_path, new_path, moved_at, move_reason, restored,
-                      request_id, status, error, updated_at, source_move_id
+                      request_id, status, error, updated_at, source_move_id,
+                      snapshot_json, settled
                FROM move_history WHERE request_id = ?""",
             (request_id,),
         ) as cursor:
@@ -2826,7 +2950,8 @@ class CacheManager:
         """Return the move_history row with the given id, or None."""
         async with self._db.execute(
             """SELECT id, original_path, new_path, moved_at, move_reason, restored,
-                      request_id, status, error, updated_at, source_move_id
+                      request_id, status, error, updated_at, source_move_id,
+                      snapshot_json, settled
                FROM move_history WHERE id = ?""",
             (move_id,),
         ) as cursor:
@@ -2850,13 +2975,26 @@ class CacheManager:
         await self._db.commit()
         return cursor.rowcount > 0
 
+    async def find_restore_request_for_source(self, source_move_id: int) -> dict | None:
+        """Return the latest restore request row recorded for a source move id."""
+        async with self._db.execute(
+            """SELECT id, original_path, new_path, moved_at, move_reason, restored,
+                      request_id, status, error, updated_at, source_move_id,
+                      snapshot_json, settled
+               FROM move_history
+               WHERE source_move_id = ? AND move_reason = 'restore'
+               ORDER BY id DESC LIMIT 1""",
+            (source_move_id,),
+        ) as cursor:
+            return self._move_row_to_dict(await cursor.fetchone())
+
     async def find_active_move_for_original(self, original_path: str) -> dict | None:
         """Return the latest un-restored junk/edit move row for an original path."""
         async with self._db.execute(
             """SELECT id, original_path, new_path, move_reason, restored, request_id, status
                FROM move_history
                WHERE original_path = ?
-                 AND (move_reason IS NULL OR move_reason != 'restore')
+                 AND (move_reason IS NULL OR move_reason NOT IN ('restore', 'rate'))
                  AND restored = 0
                ORDER BY id DESC LIMIT 1""",
             (original_path,),
@@ -2877,13 +3015,13 @@ class CacheManager:
     async def get_stale_pending_moves(self, cutoff_ts: int) -> list:
         """Return stale rows that are still awaiting a helper result.
 
-        Only actual requests qualify: junk/edit rows with status 'pending' and
-        restore requests with status 'restore_pending'. Source rows waiting on a
-        restore request are driven by that request's outcome and never swept.
+        Only actual requests qualify: junk/edit/rate rows with status 'pending'
+        and restore requests with status 'restore_pending'. Source rows waiting
+        on a restore request are driven by that request's outcome and never swept.
         """
         async with self._db.execute(
             """SELECT id, original_path, new_path, move_reason, request_id, status,
-                      moved_at, updated_at
+                      moved_at, updated_at, source_move_id, snapshot_json
                FROM move_history
                WHERE (status = 'pending'
                       OR (status = 'restore_pending' AND move_reason = 'restore'))
@@ -2902,9 +3040,79 @@ class CacheManager:
                 "status": row[5],
                 "moved_at": row[6],
                 "updated_at": row[7],
+                "source_move_id": row[8],
+                "snapshot_json": row[9],
             }
             for row in rows
         ]
+
+    # ─── DB snapshot for rollback of failed/cancelled moves ──────────────────
+
+    async def get_file_snapshot(self, file_path: str) -> dict | None:
+        """Snapshot the media_files + exif_data rows for a path.
+
+        Rescanning can rebuild EXIF-derived fields but cannot recover DB-only
+        metadata (favorites, ratings, burst metadata), so a move records this
+        snapshot and restores it when the move fails, is cancelled or times out.
+        """
+        async with self._db.execute(
+            "SELECT * FROM media_files WHERE path = ?", (file_path,)
+        ) as cursor:
+            row = await cursor.fetchone()
+            if row is None:
+                return None
+            cols = [d[0] for d in cursor.description]
+        row_dict = dict(zip(cols, row))
+        file_id = row_dict.get("id")
+        media = {
+            c: row_dict[c] for c in _MEDIA_SNAPSHOT_COLUMNS if c in row_dict
+        }
+        exif = None
+        if file_id is not None:
+            async with self._db.execute(
+                "SELECT * FROM exif_data WHERE file_id = ?", (file_id,)
+            ) as cursor:
+                erow = await cursor.fetchone()
+                if erow is not None:
+                    ecols = [d[0] for d in cursor.description]
+                    erow_dict = dict(zip(ecols, erow))
+                    exif = {c: erow_dict[c] for c in _EXIF_SNAPSHOT_COLUMNS if c in erow_dict}
+        return {"media": media, "exif": exif}
+
+    async def restore_file_snapshot(self, snapshot: dict) -> bool:
+        """Restore a previously captured DB snapshot (idempotent upsert)."""
+        if not isinstance(snapshot, dict):
+            return False
+        media = snapshot.get("media")
+        if not isinstance(media, dict) or not media.get("path"):
+            return False
+        cols = [c for c in _MEDIA_SNAPSHOT_COLUMNS if c in media]
+        placeholders = ", ".join("?" for _ in cols)
+        updates = ", ".join(f"{c} = excluded.{c}" for c in cols if c != "path")
+        await self._db.execute(
+            f"INSERT INTO media_files ({', '.join(cols)}) VALUES ({placeholders}) "
+            f"ON CONFLICT(path) DO UPDATE SET {updates}",
+            [media[c] for c in cols],
+        )
+        async with self._db.execute(
+            "SELECT id FROM media_files WHERE path = ?", (media["path"],)
+        ) as cursor:
+            row = await cursor.fetchone()
+        file_id = row[0] if row else 0
+        exif = snapshot.get("exif")
+        if file_id and isinstance(exif, dict):
+            ecols = [c for c in _EXIF_SNAPSHOT_COLUMNS if c in exif]
+            if ecols:
+                all_cols = ["file_id"] + ecols
+                placeholders = ", ".join("?" for _ in all_cols)
+                updates = ", ".join(f"{c} = excluded.{c}" for c in ecols)
+                await self._db.execute(
+                    f"INSERT INTO exif_data ({', '.join(all_cols)}) VALUES ({placeholders}) "
+                    f"ON CONFLICT(file_id) DO UPDATE SET {updates}",
+                    [file_id] + [exif[c] for c in ecols],
+                )
+        await self._db.commit()
+        return file_id > 0
     
     async def mark_move_restored(self, move_id: int) -> None:
         """Mark a move as restored.

@@ -253,7 +253,10 @@ def spool_instance_dir_name(entry_id: str, base_folder: str) -> str:
     spool share without colliding.
     """
     name = os.path.basename(base_folder.rstrip("/")) or "media"
-    slug = "".join(ch if (ch.isalnum() or ch in "-_") else "_" for ch in name)
+    # ASCII-only so the NAS agent's INSTANCE_NAME_RE always accepts the folder
+    slug = "".join(
+        ch if ((ch.isascii() and ch.isalnum()) or ch in "-_") else "_" for ch in name
+    )
     slug = slug.strip("_")[:40] or "media"
     return f"{slug}_{entry_id}"
 
@@ -309,6 +312,9 @@ class SpoolMover(FileMover):
         max_pending: int | None = None,
     ) -> None:
         self._hass = hass
+        # The raw configured root is what the sensor advertises as media_path and
+        # what the helper's media_roots map keys match, so send it verbatim.
+        self._media_root = base_folder
         self._base_folder = base_folder.rstrip("/") or "/"
         self._spool_root = spool_root
         self._instance_root = Path(spool_root) / instance_name
@@ -381,7 +387,7 @@ class SpoolMover(FileMover):
             "version": SPOOL_REQUEST_VERSION,
             "request_id": request_id,
             "instance": self._instance_name,
-            "media_root": self._base_folder,
+            "media_root": self._media_root,
             "op": request.op.value,
             "path": rel_source,
             "restore_target": rel_target,
@@ -462,9 +468,22 @@ class SpoolMover(FileMover):
                 )
         return None
 
+    def _ensure_spool_subdir(self, name: str) -> Path:
+        """Return an instance subfolder, creating only levels below the shared root.
+
+        The shared root must already exist (a mounted NAS share); recreating it
+        locally would queue requests where the NAS helper can never see them.
+        """
+        root = Path(self._spool_root)
+        if not root.is_dir():
+            raise FileNotFoundError(f"spool folder is not available: {self._spool_root}")
+        self._instance_root.mkdir(exist_ok=True)
+        subdir = self._instance_root / name
+        subdir.mkdir(exist_ok=True)
+        return subdir
+
     def _write_request(self, request_id: str, payload: dict) -> None:
-        inbox = self._instance_root / SPOOL_INBOX_DIR
-        inbox.mkdir(parents=True, exist_ok=True)
+        inbox = self._ensure_spool_subdir(SPOOL_INBOX_DIR)
         tmp = inbox / f"{request_id}.json.tmp"
         final = inbox / f"{request_id}.json"
         with open(tmp, "w", encoding="utf-8") as fh:
@@ -474,8 +493,7 @@ class SpoolMover(FileMover):
         os.replace(tmp, final)
 
     def _write_cancel_marker(self, request_id: str) -> None:
-        cancelled = self._instance_root / SPOOL_CANCELLED_DIR
-        cancelled.mkdir(parents=True, exist_ok=True)
+        cancelled = self._ensure_spool_subdir(SPOOL_CANCELLED_DIR)
         marker = cancelled / f"{request_id}.cancel"
         marker.write_text(
             datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),

@@ -11,14 +11,15 @@ Spool layout (one root per NAS, one subfolder per Media Index instance):
     <spool_root>/_state/heartbeat.json
     <spool_root>/<instance>/inbox/<request_id>.json
     <spool_root>/<instance>/processing/<request_id>.json
-    <spool_root>/<instance>/processing/<request_id>.journal
     <spool_root>/<instance>/done/<request_id>.json
     <spool_root>/<instance>/failed/<request_id>.json
     <spool_root>/<instance>/cancelled/<request_id>.cancel
+    <state_dir>/<instance>/<request_id>.journal     # private helper state
 
 All spool I/O is anchored to no-follow directory descriptors, the request is only
 removed after its result is durably published, and the journal written before a
-move lets an interrupted run replay the real outcome.
+move lets an interrupted run replay the real outcome. Journals live in
+``state_dir`` (outside the Home Assistant-writable spool share).
 
 Python 3.8+ standard library only. See MEDIA_INDEX_MOVE_AGENT.md for setup.
 """
@@ -52,9 +53,11 @@ HEX_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 INSTANCE_NAME_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 RESULT_NAME_RE = re.compile(r"^[0-9a-f]{32}\.(?:json|cancel)$")
 JOURNAL_SUFFIX = ".journal"
+DEFAULT_STATE_DIR_NAME = "media_index_move_agent_state"
 
 _O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
 _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
 _O_BINARY = getattr(os, "O_BINARY", 0)
 _O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
 
@@ -127,6 +130,16 @@ def load_config(path):
     if log_file is not None and not isinstance(log_file, str):
         raise ValueError("log_file must be a string")
 
+    state_dir = raw.get("state_dir")
+    if state_dir is not None and (not isinstance(state_dir, str) or not state_dir.strip()):
+        raise ValueError("state_dir must be a non-empty string")
+    if not state_dir:
+        # Private helper state (recovery journals) must live outside the spool
+        # share, which Home Assistant can write to.
+        state_dir = os.path.join(
+            os.path.dirname(os.path.abspath(path)), DEFAULT_STATE_DIR_NAME
+        )
+
     return {
         "spool_root": spool_root,
         "media_roots": dict(media_roots),
@@ -134,6 +147,7 @@ def load_config(path):
         "retention_days": float(retention_days),
         "log_file": log_file or None,
         "poll_interval": float(raw.get("poll_interval", 5)),
+        "state_dir": state_dir,
     }
 
 
@@ -210,6 +224,14 @@ class SafeDir:
             fd, self._fd = self._fd, None
             os.close(fd)
 
+    def fsync(self):
+        """Flush directory entry changes to disk (POSIX only; best effort)."""
+        if self._fd is not None:
+            try:
+                os.fsync(self._fd)
+            except OSError:
+                pass
+
     def __enter__(self):
         return self
 
@@ -230,6 +252,7 @@ class SafeDir:
     def unlink(self, name):
         if self._fd is not None:
             os.unlink(name, dir_fd=self._fd)
+            self.fsync()
             return
         os.unlink(os.path.join(self._path, name))
 
@@ -237,18 +260,23 @@ class SafeDir:
         dest_name = dest_name or name
         if self._fd is not None and dest_dir._fd is not None:
             os.rename(name, dest_name, src_dir_fd=self._fd, dst_dir_fd=dest_dir._fd)
+            self.fsync()
+            dest_dir.fsync()
             return
         os.rename(os.path.join(self._path, name), os.path.join(dest_dir._path, dest_name))
 
     def open_regular(self, name):
         """Open a regular file for reading without following symlinks."""
+        # O_NONBLOCK so a FIFO planted at the name cannot stall the helper before
+        # fstat() rejects it as non-regular.
+        flags = os.O_RDONLY | _O_NOFOLLOW | _O_CLOEXEC | _O_NONBLOCK
         if self._fd is not None:
-            fd = os.open(name, os.O_RDONLY | _O_NOFOLLOW | _O_CLOEXEC, dir_fd=self._fd)
+            fd = os.open(name, flags, dir_fd=self._fd)
         else:
             path = os.path.join(self._path, name)
             if os.path.islink(path):
                 raise OSError(errno.ELOOP, "refusing to follow symlink", path)
-            fd = os.open(path, os.O_RDONLY | _O_BINARY)
+            fd = os.open(path, flags | _O_BINARY)
         try:
             if not stat.S_ISREG(os.fstat(fd).st_mode):
                 raise OSError(errno.EINVAL, "not a regular file", name)
@@ -259,7 +287,7 @@ class SafeDir:
 
     def open_lock_file(self, name):
         """Open (creating if needed) a regular lock file without following symlinks."""
-        flags = os.O_RDWR | os.O_CREAT | _O_NOFOLLOW | _O_CLOEXEC | _O_BINARY
+        flags = os.O_RDWR | os.O_CREAT | _O_NOFOLLOW | _O_CLOEXEC | _O_NONBLOCK | _O_BINARY
         if self._fd is not None:
             fd = os.open(name, flags, 0o600, dir_fd=self._fd)
         else:
@@ -275,8 +303,15 @@ class SafeDir:
             raise
         return os.fdopen(fd, "r+b")
 
-    def write_json(self, name, payload):
-        """Atomically write JSON; the temp file is created exclusively (never a symlink)."""
+    def write_json(self, name, payload, mode=0o644):
+        """Atomically and durably publish JSON.
+
+        The temp file is created exclusively (never follows or reuses a planted
+        symlink); its mode is set to ``mode`` so separate HA/helper accounts can
+        read spool results while private state stays restricted. The file and
+        then the directory are fsynced so a successful return means the record
+        survives a power loss.
+        """
         data = json.dumps(payload, separators=(",", ":")).encode("utf-8")
         flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW | _O_CLOEXEC | _O_BINARY
         if self._fd is not None:
@@ -284,7 +319,7 @@ class SafeDir:
             for _ in range(32):
                 candidate = ".%s.%s.tmp" % (name, os.urandom(8).hex())
                 try:
-                    fd = os.open(candidate, flags, 0o600, dir_fd=self._fd)
+                    fd = os.open(candidate, flags, mode, dir_fd=self._fd)
                 except FileExistsError:
                     continue
                 tmp = candidate
@@ -298,6 +333,7 @@ class SafeDir:
                     os.fsync(fh.fileno())
                 # rename(2) overwrites an existing destination atomically on POSIX
                 os.rename(tmp, name, src_dir_fd=self._fd, dst_dir_fd=self._fd)
+                self.fsync()
             except BaseException:
                 try:
                     os.unlink(tmp, dir_fd=self._fd)
@@ -309,7 +345,7 @@ class SafeDir:
         for _ in range(32):
             candidate = os.path.join(self._path, ".%s.%s.tmp" % (name, os.urandom(8).hex()))
             try:
-                fd = os.open(candidate, flags, 0o600)
+                fd = os.open(candidate, flags, mode)
             except FileExistsError:
                 continue
             tmp = candidate
@@ -328,6 +364,22 @@ class SafeDir:
             except OSError:
                 pass
             raise
+
+
+def _fsync_dir(path):
+    """Flush a media directory entry change to disk (POSIX only; best effort)."""
+    if not _DIR_FD_OK:
+        return
+    try:
+        fd = os.open(path, os.O_RDONLY | _O_DIRECTORY | _O_CLOEXEC)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
 
 
 def _create_temp_file(directory, base):
@@ -353,6 +405,12 @@ class MoveAgent:
         )
         self.allowed_extensions = set(config.get("allowed_extensions", DEFAULT_MEDIA_EXTENSIONS))
         self.retention_days = float(config.get("retention_days", 30))
+        self.state_dir = os.path.abspath(
+            config.get("state_dir")
+            or os.path.join(
+                os.path.dirname(os.path.abspath(__file__)), DEFAULT_STATE_DIR_NAME
+            )
+        )
         self._started_at = utc_now()
 
     # ─── pass orchestration ──────────────────────────────────────────────────
@@ -422,6 +480,7 @@ class MoveAgent:
 
     def _process_instance_dirs(self, instance, instance_dir, stats):
         dirs = {}
+        journal_dir = None
         try:
             for sub in (INBOX, PROCESSING, DONE, FAILED):
                 dirs[sub] = instance_dir.open_child(sub, create=sub in (PROCESSING, DONE, FAILED))
@@ -434,6 +493,13 @@ class MoveAgent:
             self._close_dirs(dirs)
             return
         try:
+            try:
+                journal_dir = self._open_journal_dir(instance)
+            except OSError as err:
+                LOG.error(
+                    "Cannot open journal directory %s for %s: %s", self.state_dir, instance, err
+                )
+                return
             # Recover any request left in processing by an interrupted run, then inbox.
             for subdir in (PROCESSING, INBOX):
                 src_dir = dirs[subdir]
@@ -456,12 +522,14 @@ class MoveAgent:
                             continue
                     stats["processed"] += 1
                     try:
-                        published = self._handle_request(instance, dirs, request_id, stats)
+                        published = self._handle_request(
+                            instance, dirs, journal_dir, request_id, stats
+                        )
                     except Exception as err:  # noqa: BLE001 - never let one request kill the pass
                         LOG.exception(
                             "Unexpected error processing %s/%s: %s", instance, entry, err
                         )
-                        if self._has_journal(dirs[PROCESSING], request_id):
+                        if self._has_journal(journal_dir, request_id):
                             # The move may already have happened; keep the request and
                             # journal so the next pass can recover the real outcome.
                             published = False
@@ -471,26 +539,43 @@ class MoveAgent:
                                 error="helper_error",
                             )
                     if published:
-                        self._discard_request(dirs[PROCESSING], request_id)
-            self._prune_orphan_journals(dirs[PROCESSING])
+                        self._discard_request(dirs[PROCESSING], journal_dir, request_id)
+            self._prune_orphan_journals(dirs[PROCESSING], journal_dir)
         finally:
+            if journal_dir is not None:
+                journal_dir.close()
             self._close_dirs(dirs)
 
-    def _prune_orphan_journals(self, processing_dir):
+    def _open_journal_dir(self, instance):
+        """Open (creating if needed) this instance's private journal directory.
+
+        Journals live under ``state_dir``, which is outside the HA-writable spool
+        share, so Home Assistant cannot forge recovery state.
+        """
+        if not os.path.isdir(self.state_dir):
+            os.makedirs(self.state_dir, mode=0o700, exist_ok=True)
+        with SafeDir.open(self.state_dir) as state_root:
+            return state_root.open_child(instance, create=True)
+
+    def _prune_orphan_journals(self, processing_dir, journal_dir):
         """Remove journals whose request is gone (outcome was already published)."""
         try:
             entries = processing_dir.listdir()
         except OSError:
             return
         stems = {e[:-5] for e in entries if e.endswith(".json") and HEX_ID_RE.match(e[:-5])}
-        for entry in entries:
+        try:
+            journals = journal_dir.listdir()
+        except OSError:
+            return
+        for entry in journals:
             if not entry.endswith(JOURNAL_SUFFIX):
                 continue
             stem = entry[: -len(JOURNAL_SUFFIX)]
             if not HEX_ID_RE.match(stem) or stem in stems:
                 continue
             try:
-                processing_dir.unlink(entry)
+                journal_dir.unlink(entry)
             except OSError as err:
                 LOG.debug("Could not remove orphan journal %s: %s", entry, err)
 
@@ -501,14 +586,14 @@ class MoveAgent:
                 directory.close()
 
     @staticmethod
-    def _has_journal(processing_dir, request_id):
+    def _has_journal(journal_dir, request_id):
         try:
-            return stat.S_ISREG(processing_dir.lstat(request_id + JOURNAL_SUFFIX).st_mode)
+            return stat.S_ISREG(journal_dir.lstat(request_id + JOURNAL_SUFFIX).st_mode)
         except OSError:
             return False
 
     @staticmethod
-    def _discard_request(processing_dir, request_id):
+    def _discard_request(processing_dir, journal_dir, request_id):
         # Remove the request first and keep the journal if that fails: a crash
         # between the two unlinks leaves only an orphaned journal (cleaned up
         # later), never a request whose outcome journal has been lost.
@@ -520,7 +605,7 @@ class MoveAgent:
             LOG.debug("Could not remove request %s.json: %s", request_id, err)
             return
         try:
-            processing_dir.unlink(request_id + JOURNAL_SUFFIX)
+            journal_dir.unlink(request_id + JOURNAL_SUFFIX)
         except FileNotFoundError:
             pass
         except OSError as err:
@@ -543,9 +628,9 @@ class MoveAgent:
             raise RequestError("invalid_request", "request must be a JSON object")
         return request
 
-    def _read_journal(self, processing_dir, request_id):
+    def _read_journal(self, journal_dir, request_id):
         try:
-            with processing_dir.open_regular(request_id + JOURNAL_SUFFIX) as handle:
+            with journal_dir.open_regular(request_id + JOURNAL_SUFFIX) as handle:
                 data = json.loads(handle.read().decode("utf-8"))
         except (OSError, ValueError):
             return None
@@ -560,7 +645,7 @@ class MoveAgent:
         except OSError:
             return False
 
-    def _handle_request(self, instance, dirs, request_id, stats):
+    def _handle_request(self, instance, dirs, journal_dir, request_id, stats):
         """Process a claimed request. Returns True once a durable result is published."""
         processing = dirs[PROCESSING]
         op = None
@@ -591,7 +676,7 @@ class MoveAgent:
             # The journal written before a move lets an interrupted run replay the
             # real outcome instead of losing it.
             recovery = self._recover_from_journal(
-                self._read_journal(processing, request_id), request
+                self._read_journal(journal_dir, request_id), request
             )
             if recovery is not None:
                 status, detail = recovery
@@ -634,11 +719,12 @@ class MoveAgent:
                 "dest": dest_rel,
                 "updated_at": utc_now(),
             }
-            processing.write_json(request_id + JOURNAL_SUFFIX, journal)
+            # Journal is durable (file + directory fsynced) before the move starts.
+            journal_dir.write_json(request_id + JOURNAL_SUFFIX, journal, mode=0o600)
             self._perform(src, dest)
             journal["state"] = "moved"
             journal["updated_at"] = utc_now()
-            processing.write_json(request_id + JOURNAL_SUFFIX, journal)
+            journal_dir.write_json(request_id + JOURNAL_SUFFIX, journal, mode=0o600)
             published = self._publish(
                 dirs, request_id, DONE, instance, op, "completed", dest_path=dest_rel
             )
@@ -662,7 +748,13 @@ class MoveAgent:
 
     def _recover_from_journal(self, journal, request):
         """Return ("completed", dest_rel) / ("failed", code) for an interrupted
-        previous attempt, or None when the move should be planned and executed."""
+        previous attempt, or None when the move should be planned and executed.
+
+        The journal is private helper state (outside the HA-writable spool) and
+        every path it mentions is re-validated against the mapped media root
+        before any file is touched; the source is only unlinked when the
+        destination is verified to be this source's published copy.
+        """
         if not isinstance(journal, dict):
             return None
         state = journal.get("state")
@@ -672,37 +764,97 @@ class MoveAgent:
         dest_rel = journal.get("dest")
         src_rel = journal.get("path")
         nas_root = self.media_roots.get(journal.get("media_root"))
-        if op not in ("junk", "edit", "restore") or not dest_rel or not src_rel or not nas_root:
+        if (
+            op not in ("junk", "edit", "restore")
+            or not isinstance(dest_rel, str)
+            or not isinstance(src_rel, str)
+            or not nas_root
+        ):
             return None
         if request.get("op") != op or request.get("path") != src_rel:
             return None
-        if state == "moved":
-            return ("completed", dest_rel)
         try:
             root_real = os.path.realpath(nas_root)
             src = self._resolve(root_real, _validate_rel(src_rel))
             dest = self._resolve(root_real, _validate_rel(dest_rel))
         except (RequestError, OSError):
             return None
-        dest_exists = os.path.lexists(dest)
+        if not os.path.isdir(root_real):
+            return None
+        if not self._recovery_paths_ok(op, request, root_real, src, dest):
+            return None
         src_exists = os.path.lexists(src)
+        dest_exists = os.path.lexists(dest)
         if op == "edit":
             # Overwriting _Edit is idempotent: re-execute while the source exists.
-            return ("completed", dest_rel) if (dest_exists and not src_exists) else None
-        # junk/restore destinations are chosen not to exist before the move, so an
-        # existing destination proves the move was performed.
+            if not src_exists and dest_exists:
+                return ("completed", dest_rel)
+            return None
         if not dest_exists:
             return ("failed", "not_found") if not src_exists else None
-        if src_exists and not os.path.islink(src) and os.path.isfile(src):
-            try:
-                os.unlink(src)
-                LOG.info("Finished interrupted move: %s -> %s", src_rel, dest_rel)
-            except OSError as err:
-                LOG.warning(
-                    "Could not finish interrupted move %s -> %s: %s", src_rel, dest_rel, err
-                )
-                return None
+        if state == "moved" or not src_exists:
+            return ("completed", dest_rel)
+        # Source and destination both exist: finish the move only when the
+        # destination is verifiably this source's published copy.
+        if not self._same_file(src, dest):
+            LOG.warning(
+                "Journal destination %s does not match source %s; re-planning",
+                dest_rel, src_rel,
+            )
+            return None
+        try:
+            os.unlink(src)
+            _fsync_dir(os.path.dirname(src))
+            LOG.info("Finished interrupted move: %s -> %s", src_rel, dest_rel)
+        except OSError as err:
+            LOG.warning("Could not finish interrupted move %s -> %s: %s", src_rel, dest_rel, err)
+            return None
         return ("completed", dest_rel)
+
+    def _recovery_paths_ok(self, op, request, root_real, src, dest):
+        """Re-validate journal paths exactly like a fresh request would be."""
+        src_abs = os.path.abspath(src)
+        dest_abs = os.path.abspath(dest)
+        # No symlink anywhere in either path, and both inside the media root
+        if os.path.realpath(src_abs) != src_abs or os.path.realpath(dest_abs) != dest_abs:
+            return False
+        if not _is_within(src_abs, root_real) or not _is_within(dest_abs, root_real):
+            return False
+        name = os.path.basename(src_abs)
+        if op == "edit":
+            edit_dir = os.path.realpath(os.path.join(root_real, "_Edit"))
+            return os.path.dirname(dest_abs) == edit_dir and os.path.basename(dest_abs) == name
+        if op == "junk":
+            junk_dir = os.path.realpath(os.path.join(root_real, "_Junk"))
+            if os.path.dirname(dest_abs) != junk_dir:
+                return False
+            stem, ext = os.path.splitext(name)
+            dest_stem, dest_ext = os.path.splitext(os.path.basename(dest_abs))
+            if dest_ext.lower() != ext.lower():
+                return False
+            return dest_stem == stem or re.fullmatch(
+                re.escape(stem) + r"_[0-9]+", dest_stem
+            ) is not None
+        target = request.get("restore_target")
+        if not isinstance(target, str):
+            return False
+        try:
+            expected = self._resolve(root_real, _validate_rel(target))
+        except RequestError:
+            return False
+        return dest_abs == os.path.abspath(expected)
+
+    @staticmethod
+    def _same_file(a, b):
+        """True when b looks like a published copy of a (same inode, or same size+mtime)."""
+        try:
+            sa = os.stat(a)
+            sb = os.stat(b)
+        except OSError:
+            return False
+        if (sa.st_dev, sa.st_ino) == (sb.st_dev, sb.st_ino):
+            return True
+        return sa.st_size == sb.st_size and sa.st_mtime_ns == sb.st_mtime_ns
 
     def _plan(self, op, nas_root, media_root, request):
         """Validate the request and resolve (src, dest, dest_rel) without moving."""
@@ -812,11 +964,14 @@ class MoveAgent:
             # os.replace overwrites atomically (used by 'edit'); callers ensure no
             # existing destination for junk/restore moves.
             os.replace(src, dest)
-            return
         except OSError as err:
             if err.errno != errno.EXDEV:
                 raise RequestError("move_failed", str(err))
-        self._copy_then_unlink(src, dest)
+            self._copy_then_unlink(src, dest)
+            return
+        # Media directory changes must be durable before completion is reported.
+        _fsync_dir(os.path.dirname(dest))
+        _fsync_dir(os.path.dirname(src))
 
     def _copy_then_unlink(self, src, dest):
         """Cross-volume move: copy to an exclusive temp file, fsync, publish, unlink.
@@ -840,6 +995,7 @@ class MoveAgent:
                 pass
             os.replace(tmp, dest)
             tmp = None
+            _fsync_dir(directory)
         except OSError as err:
             raise RequestError("move_failed", str(err))
         finally:
@@ -850,6 +1006,7 @@ class MoveAgent:
                     pass
         try:
             os.unlink(src)
+            _fsync_dir(os.path.dirname(src))
         except OSError as err:
             raise RequestError(
                 "move_failed", "copied to destination but could not remove source: %s" % err
@@ -930,6 +1087,53 @@ class MoveAgent:
                         sub_dir.close()
             finally:
                 instance_dir.close()
+        pruned += self._prune_journals(cutoff)
+        return pruned
+
+    def _prune_journals(self, cutoff):
+        """Prune stale journals from the private state directory."""
+        if not os.path.isdir(self.state_dir):
+            return 0
+        pruned = 0
+        try:
+            state_root = SafeDir.open(self.state_dir)
+        except OSError:
+            return 0
+        with state_root:
+            try:
+                names = state_root.listdir()
+            except OSError:
+                return 0
+            for name in names:
+                if not INSTANCE_NAME_RE.match(name):
+                    continue
+                try:
+                    if not stat.S_ISDIR(state_root.lstat(name).st_mode):
+                        continue
+                    instance_dir = state_root.open_child(name)
+                except OSError:
+                    continue
+                try:
+                    try:
+                        entries = instance_dir.listdir()
+                    except OSError:
+                        entries = []
+                    for entry in entries:
+                        if not (
+                            entry.endswith(JOURNAL_SUFFIX)
+                            and HEX_ID_RE.match(entry[: -len(JOURNAL_SUFFIX)])
+                        ):
+                            continue
+                        try:
+                            st = instance_dir.lstat(entry)
+                            if not stat.S_ISREG(st.st_mode) or st.st_mtime >= cutoff:
+                                continue
+                            instance_dir.unlink(entry)
+                            pruned += 1
+                        except OSError as err:
+                            LOG.warning("Could not prune journal %s/%s: %s", name, entry, err)
+                finally:
+                    instance_dir.close()
         return pruned
 
 
@@ -942,27 +1146,30 @@ class InstanceLock:
         self._handle = None
 
     def acquire(self):
-        try:
-            root = SafeDir.open(self.spool_root)
-        except OSError:
-            return False
+        """Acquire the lock.
+
+        Returns True when acquired, False when another run holds it; raises
+        OSError when the lock storage itself is unreachable (missing volume,
+        permissions, ...) so the caller can distinguish contention from failure.
+        """
+        root = SafeDir.open(self.spool_root)
         try:
             state_dir = root.open_child(STATE_DIR, create=True)
-        except OSError:
-            return False
         finally:
             root.close()
         try:
             handle = state_dir.open_lock_file(LOCK_FILE)
-        except OSError:
+        except BaseException:
             state_dir.close()
-            return False
+            raise
         try:
             fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
+        except OSError as err:
             handle.close()
             state_dir.close()
-            return False
+            if err.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                return False
+            raise
         self._state_dir = state_dir
         self._handle = handle
         return True
@@ -1027,28 +1234,48 @@ def main(argv=None):
 
     agent = MoveAgent(config)
     lock = InstanceLock(agent.spool_root)
-    if not lock.acquire():
-        LOG.warning("Another media_index_move_agent run holds the lock; exiting")
-        return 0
-
     loop_mode = args.loop or not args.once
     sleep_s = args.sleep if args.sleep is not None else config.get("poll_interval", 5)
-    try:
-        if not loop_mode:
+
+    if not loop_mode:
+        try:
+            acquired = lock.acquire()
+        except OSError as err:
+            LOG.error("Spool storage %s is unavailable: %s", agent.spool_root, err)
+            return 1
+        if not acquired:
+            LOG.warning("Another media_index_move_agent run holds the lock; exiting")
+            return 0
+        try:
             agent.run_once()
             return 0
-        LOG.info("Media Index move agent %s started (loop, sleep=%ss)", HELPER_VERSION, sleep_s)
+        finally:
+            lock.release()
+
+    LOG.info("Media Index move agent %s started (loop, sleep=%ss)", HELPER_VERSION, sleep_s)
+    try:
         while True:
             try:
-                agent.run_once()
-            except Exception as err:  # noqa: BLE001 - keep the loop alive
-                LOG.exception("Error during pass: %s", err)
+                if not lock.acquire():
+                    LOG.warning("Another media_index_move_agent run holds the lock; retrying")
+                else:
+                    try:
+                        agent.run_once()
+                    except Exception as err:  # noqa: BLE001 - keep the loop alive
+                        LOG.exception("Error during pass: %s", err)
+                    finally:
+                        lock.release()
+            except OSError as err:
+                # Storage not mounted yet (boot-up task) or temporarily gone:
+                # report it and retry instead of exiting successfully.
+                LOG.error(
+                    "Spool storage %s is unavailable (%s); retrying in %ss",
+                    agent.spool_root, err, sleep_s,
+                )
             time.sleep(max(1.0, float(sleep_s)))
     except KeyboardInterrupt:
         LOG.info("Interrupted; exiting")
         return 0
-    finally:
-        lock.release()
 
 
 if __name__ == "__main__":

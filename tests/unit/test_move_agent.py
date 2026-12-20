@@ -44,16 +44,19 @@ def env(tmp_path):
     instance_dir = spool / INSTANCE
     (instance_dir / "inbox").mkdir(parents=True)
     (instance_dir / "cancelled").mkdir(parents=True)
+    state_dir = tmp_path / "agent_state"
     config = {
         "spool_root": str(spool),
         "media_roots": {MEDIA_ROOT_KEY: str(media)},
         "allowed_extensions": _agent_mod.DEFAULT_MEDIA_EXTENSIONS,
         "retention_days": 30,
+        "state_dir": str(state_dir),
     }
     return {
         "media": media,
         "spool": spool,
         "instance_dir": instance_dir,
+        "state_dir": state_dir / INSTANCE,
         "config": config,
         "agent": MoveAgent(config),
     }
@@ -407,7 +410,7 @@ def _journal(env, request_id, state, op, path, dest, media_root=MEDIA_ROOT_KEY):
         "dest": dest,
         "updated_at": "2026-12-19T18:00:00Z",
     }
-    directory = env["instance_dir"] / "processing"
+    directory = env["state_dir"]
     directory.mkdir(parents=True, exist_ok=True)
     path_obj = directory / f"{request_id}.journal"
     path_obj.write_text(json.dumps(journal), encoding="utf-8")
@@ -433,7 +436,7 @@ class TestJournalRecovery:
         assert dest.read_text() == "moved"
         processing = env["instance_dir"] / "processing"
         assert list(processing.glob("*.json")) == []
-        assert list(processing.glob("*.journal")) == []
+        assert list(env["state_dir"].glob("*.journal")) == []
 
     def test_interrupted_move_without_dest_reexecutes(self, env):
         media = env["media"]
@@ -475,8 +478,7 @@ class TestJournalRecovery:
 
         assert stats["failed"] == 1
         assert _result(env, rid, "failed")["error"] == "not_found"
-        processing = env["instance_dir"] / "processing"
-        assert list(processing.glob("*.journal")) == []
+        assert list(env["state_dir"].glob("*.journal")) == []
 
     def test_result_write_failure_keeps_request_for_retry(self, env, monkeypatch):
         media = env["media"]
@@ -488,7 +490,7 @@ class TestJournalRecovery:
         original_write_json = _agent_mod.SafeDir.write_json
         state = {"failed_once": False}
 
-        def flaky_write_json(self_dir, name, payload):
+        def flaky_write_json(self_dir, name, payload, mode=0o644):
             if (
                 self_dir._path
                 and os.path.basename(self_dir._path) == "done"
@@ -496,7 +498,7 @@ class TestJournalRecovery:
             ):
                 state["failed_once"] = True
                 raise OSError(errno.EIO, "simulated result write failure")
-            return original_write_json(self_dir, name, payload)
+            return original_write_json(self_dir, name, payload, mode)
 
         monkeypatch.setattr(_agent_mod.SafeDir, "write_json", flaky_write_json)
 
@@ -506,14 +508,84 @@ class TestJournalRecovery:
         # The move happened; request + journal are retained for the next pass
         assert not src.exists()
         assert (processing / f"{rid}.json").exists()
-        assert (processing / f"{rid}.journal").exists()
+        assert (env["state_dir"] / f"{rid}.journal").exists()
 
         stats = env["agent"].run_once()
         assert stats["completed"] == 1
         assert _result(env, rid)["status"] == "completed"
         assert _result(env, rid)["dest_path"] == "_Junk/img.jpg"
         assert list(processing.glob("*.json")) == []
-        assert list(processing.glob("*.journal")) == []
+        assert list(env["state_dir"].glob("*.journal")) == []
+
+    def test_forged_journal_in_spool_is_ignored(self, env):
+        """Journals live in private helper state; one planted in the HA-writable
+        processing folder has no effect."""
+        media = env["media"]
+        rid = _rid("1")
+        src = _write_media(media / "img.jpg", "real")
+        _write_media(media / "_Junk" / "evil.jpg", "decoy")
+        _enqueue(env, _request_payload(rid, "junk", "img.jpg"), subdir="processing")
+        forged = {
+            "version": 1, "request_id": rid, "state": "moved", "op": "junk",
+            "media_root": MEDIA_ROOT_KEY, "path": "img.jpg", "dest": "_Junk/evil.jpg",
+        }
+        (env["instance_dir"] / "processing" / f"{rid}.journal").write_text(
+            json.dumps(forged), encoding="utf-8"
+        )
+
+        stats = env["agent"].run_once()
+
+        assert stats["completed"] == 1
+        assert _result(env, rid)["dest_path"] == "_Junk/img.jpg"
+        assert not src.exists()
+        assert (media / "_Junk" / "img.jpg").read_text() == "real"
+        assert (media / "_Junk" / "evil.jpg").read_text() == "decoy"
+
+    def test_recovery_does_not_unlink_source_for_unrelated_destination(self, env):
+        """If something other than this source's published copy occupies the
+        journal destination, the source is re-planned instead of unlinked."""
+        media = env["media"]
+        rid = _rid("2")
+        src = _write_media(media / "img.jpg", "new content")
+        other = _write_media(media / "_Junk" / "img.jpg", "unrelated older file")
+        _enqueue(env, _request_payload(rid, "junk", "img.jpg"), subdir="processing")
+        _journal(env, rid, "executing", "junk", "img.jpg", "_Junk/img.jpg")
+
+        stats = env["agent"].run_once()
+
+        assert stats["completed"] == 1
+        assert not src.exists()
+        # Unrelated destination untouched; source moved to the next free name
+        assert other.read_text() == "unrelated older file"
+        assert (media / "_Junk" / "img_1.jpg").read_text() == "new content"
+        assert _result(env, rid)["dest_path"] == "_Junk/img_1.jpg"
+
+    def test_recovery_rejects_journal_destination_outside_junk(self, env):
+        media = env["media"]
+        rid = _rid("3")
+        src = _write_media(media / "img.jpg", "data")
+        _enqueue(env, _request_payload(rid, "junk", "img.jpg"), subdir="processing")
+        _journal(env, rid, "moved", "junk", "img.jpg", "Other/img.jpg")
+
+        stats = env["agent"].run_once()
+
+        assert stats["completed"] == 1
+        assert not src.exists()
+        assert (media / "_Junk" / "img.jpg").exists()
+        assert _result(env, rid)["dest_path"] == "_Junk/img.jpg"
+
+    def test_recovery_rejects_symlinked_source(self, env):
+        media = env["media"]
+        rid = _rid("4")
+        outside = _write_media(env["spool"].parent / "outside.jpg", "precious")
+        _symlink_or_skip(outside, media / "link.jpg")
+        _enqueue(env, _request_payload(rid, "junk", "link.jpg"), subdir="processing")
+        _journal(env, rid, "executing", "junk", "link.jpg", "_Junk/link.jpg")
+
+        env["agent"].run_once()
+
+        assert outside.read_text() == "precious"
+        assert _result(env, rid, "failed")["error"] == "symlink_rejected"
 
 
 # ─── cross-volume moves ──────────────────────────────────────────────────────
@@ -625,10 +697,110 @@ class TestSpoolConfinement:
 
     def test_orphan_journal_is_removed(self, env):
         """A journal whose request is gone (outcome already published) is cleaned up."""
-        processing = env["instance_dir"] / "processing"
         _journal(env, _rid("f"), "moved", "junk", "img.jpg", "_Junk/img.jpg")
 
         stats = env["agent"].run_once()
 
         assert stats["processed"] == 0
-        assert list(processing.glob("*.journal")) == []
+        assert list(env["state_dir"].glob("*.journal")) == []
+
+
+# ─── non-blocking open / lock failure handling / journal privacy ─────────────
+
+
+class TestStorageAndSpecialFiles:
+    def test_fifo_request_does_not_block_agent(self, env):
+        """A FIFO planted as a request must be rejected without blocking the pass."""
+        if not hasattr(os, "mkfifo"):
+            pytest.skip("FIFOs not supported on this host")
+        inbox = env["instance_dir"] / "inbox"
+        os.mkfifo(str(inbox / f"{_rid('a')}.json"))
+        _enqueue(env, _request_payload(_rid("b"), "junk", "img.jpg"))
+        _write_media(env["media"] / "img.jpg")
+
+        stats = env["agent"].run_once()
+
+        assert stats["completed"] == 1
+        assert _result(env, _rid("b"))["status"] == "completed"
+        assert _result(env, _rid("a"), "failed")["error"] == "invalid_request"
+
+    def test_fifo_in_state_journal_dir_is_rejected(self, env):
+        if not hasattr(os, "mkfifo"):
+            pytest.skip("FIFOs not supported on this host")
+        state_dir = env["state_dir"]
+        state_dir.mkdir(parents=True, exist_ok=True)
+        os.mkfifo(str(state_dir / f"{_rid('a')}.journal"))
+        src = _write_media(env["media"] / "img.jpg")
+        _enqueue(env, _request_payload(_rid("a"), "junk", "img.jpg"))
+
+        stats = env["agent"].run_once()
+
+        # A non-regular journal is ignored; the move still executes normally
+        assert stats["completed"] == 1
+        assert not src.exists()
+        assert _result(env, _rid("a"))["dest_path"] == "_Junk/img.jpg"
+
+    def test_lock_acquire_raises_for_missing_spool(self, tmp_path):
+        lock = _agent_mod.InstanceLock(str(tmp_path / "missing_spool"))
+        with pytest.raises(OSError):
+            lock.acquire()
+
+    def test_main_once_reports_unavailable_storage(self, tmp_path):
+        cfg = tmp_path / "config.json"
+        cfg.write_text(json.dumps({
+            "spool_root": str(tmp_path / "missing_spool"),
+            "media_roots": {MEDIA_ROOT_KEY: str(tmp_path)},
+            "state_dir": str(tmp_path / "state"),
+        }), encoding="utf-8")
+        assert _agent_mod.main(["--config", str(cfg), "--once"]) == 1
+
+    def test_load_config_state_dir_defaults_next_to_config(self, tmp_path):
+        cfg = tmp_path / "c.json"
+        cfg.write_text(json.dumps({
+            "spool_root": str(tmp_path / "spool"),
+            "media_roots": {"/media/x": "/volume1/x"},
+        }))
+        loaded = load_config(str(cfg))
+        assert loaded["state_dir"] == str(tmp_path / _agent_mod.DEFAULT_STATE_DIR_NAME)
+
+    def test_load_config_state_dir_override(self, tmp_path):
+        cfg = tmp_path / "c.json"
+        cfg.write_text(json.dumps({
+            "spool_root": str(tmp_path / "spool"),
+            "media_roots": {"/media/x": "/volume1/x"},
+            "state_dir": str(tmp_path / "custom_state"),
+        }))
+        assert load_config(str(cfg))["state_dir"] == str(tmp_path / "custom_state")
+
+    def test_spool_results_readable_but_journals_private(self, env, monkeypatch):
+        if os.name != "posix":
+            pytest.skip("POSIX permission bits only")
+        media = env["media"]
+        rid = _rid("a")
+        _write_media(media / "img.jpg")
+        _enqueue(env, _request_payload(rid, "junk", "img.jpg"))
+
+        original_write_json = _agent_mod.SafeDir.write_json
+        state = {"failed": False}
+
+        def flaky_write_json(self_dir, name, payload, mode=0o644):
+            if (
+                self_dir._path
+                and os.path.basename(self_dir._path) == "done"
+                and not state["failed"]
+            ):
+                state["failed"] = True
+                raise OSError(errno.EIO, "simulated")
+            return original_write_json(self_dir, name, payload, mode)
+
+        monkeypatch.setattr(_agent_mod.SafeDir, "write_json", flaky_write_json)
+        env["agent"].run_once()
+
+        journal = env["state_dir"] / f"{rid}.journal"
+        assert journal.exists()
+        assert (journal.stat().st_mode & 0o777) == 0o600
+
+        env["agent"].run_once()
+        done = env["instance_dir"] / "done" / f"{rid}.json"
+        assert done.exists()
+        assert (done.stat().st_mode & 0o777) == 0o644

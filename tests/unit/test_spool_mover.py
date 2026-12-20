@@ -335,6 +335,7 @@ class TestInstanceScoping:
         base = tmp_path / "media"
         base.mkdir()
         spool = tmp_path / "spool"
+        spool.mkdir()
         src1 = base / "a.jpg"
         src2 = base / "b.jpg"
         src1.write_text("a")
@@ -346,3 +347,44 @@ class TestInstanceScoping:
         assert ra.status == STATUS_QUEUED and rb.status == STATUS_QUEUED
         assert sorted(os.listdir(spool / "inst_a" / "inbox")) == [ra.request_id + ".json"]
         assert sorted(os.listdir(spool / "inst_b" / "inbox")) == [rb.request_id + ".json"]
+
+    async def test_non_ascii_folder_name_produces_ascii_instance_dir(self):
+        name = _fm.spool_instance_dir_name("abcdef123456", "/media/照片/家庭相册")
+        assert name.isascii()
+        assert name.startswith("media_") or name.endswith("_abcdef123456")
+
+    async def test_media_root_payload_keeps_configured_trailing_slash(self, tmp_path):
+        base = tmp_path / "media"
+        base.mkdir()
+        spool = tmp_path / "spool"
+        spool.mkdir()
+        src = base / "img.jpg"
+        src.write_text("x")
+        mover = SpoolMover(_FakeHass(), str(base) + "/", str(spool), INSTANCE)
+        rid = "f" * 32
+        result = await mover.move(
+            MoveRequest(op=MoveOp.JUNK, source_path=str(src), request_id=rid)
+        )
+        assert result.status == STATUS_QUEUED
+        payload = json.loads((spool / INSTANCE / "inbox" / f"{rid}.json").read_text())
+        # media_root must be the configured root string (what the sensor advertises
+        # as media_path and what the helper's media_roots map keys on)
+        assert payload["media_root"] == str(base) + "/"
+        assert payload["path"] == "img.jpg"
+
+    async def test_missing_spool_root_fails_without_recreating_it(self, env):
+        base, spool = env
+        missing = spool.parent / "unmounted_spool"
+        mover = SpoolMover(_FakeHass(), str(base), str(missing), INSTANCE)
+        src = _write(base / "img.jpg")
+        result = await mover.move(MoveRequest(op=MoveOp.JUNK, source_path=str(src)))
+        assert result.status == STATUS_FAILED
+        assert "not available" in result.error
+        assert not missing.exists()
+
+    async def test_cancel_fails_when_spool_root_missing(self, env):
+        base, spool = env
+        missing = spool.parent / "unmounted_spool"
+        mover = SpoolMover(_FakeHass(), str(base), str(missing), INSTANCE)
+        assert await mover.cancel("a" * 32) is False
+        assert not missing.exists()

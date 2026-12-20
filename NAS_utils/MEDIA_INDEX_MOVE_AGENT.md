@@ -36,9 +36,11 @@ cannot alter them (in this deployment: `/volume1/photo/scripts/`).
     inbox/<id>.json              # HA writes requests here
     cancelled/<id>.cancel        # HA cancel markers
     processing/                  # helper claims requests here
-    processing/<id>.journal      # destination/state journal written before the move
-    done/<id>.json               # helper results (completed / cancelled)
-    failed/<id>.json             # helper results (failed)
+    done/<id>.json               # helper results (completed / cancelled), mode 0644
+    failed/<id>.json             # helper results (failed), mode 0644
+
+<state_dir>/                     # private helper state (see state_dir below), NOT on the spool share
+  <instance>/<id>.journal        # destination/state journal written before the move, mode 0600
 ```
 
 Several Media Index instances on the same NAS share one `<spool_root>`; each gets its
@@ -68,9 +70,10 @@ by default; pass `--config PATH` to use another file.
 | `spool_root` | yes | NAS path of the spool share (what Home Assistant sees as `spool_folder`). |
 | `media_roots` | yes | Maps each instance's Home Assistant `base_folder` (the `media_root` field in requests, also the sensor's `media_path` attribute) to the same folder as the NAS sees it. Requests for an unmapped `media_root` are rejected with `unsupported_media_root`. |
 | `allowed_extensions` | no | List of allowed media extensions. Defaults to the Media Index media types (`.jpg`, `.jpeg`, `.png`, …, `.mp4`, `.mov`, …). An empty list disables the extension filter. |
-| `retention_days` | no | Prune processed result files and cancel markers older than this many days (default 30, `0` disables). |
+| `retention_days` | no | Prune processed result files, cancel markers and stale journals older than this many days (default 30, `0` disables). |
 | `log_file` | no | Log file path (also logs to stderr). |
 | `poll_interval` | no | Default sleep for `--loop` (default 5 seconds). |
+| `state_dir` | no | Private helper state directory for recovery journals (default: `media_index_move_agent_state` next to the config file). It must be **outside** the spool share so Home Assistant cannot write to it; in this deployment `/volume1/photo/scripts/media_index_move_agent_state`. |
 
 To find the NAS path of a media share, open a shell on the NAS and look under
 `/volume1`; the HA `base_folder` of each Media Index entry is shown on its sensor as
@@ -95,8 +98,10 @@ python3 /volume1/photo/scripts/media_index_move_agent.py --config /volume1/photo
 | `--version` | Print helper version. |
 
 Exit codes: `0` success (including per-request rejections, which are reported in
-`failed/`), `2` invalid configuration. An overlapping run exits `0` without doing
-anything when another pass holds `_state/agent.lock`.
+`failed/`), `1` spool storage unavailable (`--once` only), `2` invalid configuration.
+An overlapping run exits `0` without doing anything when another pass holds
+`_state/agent.lock`. In `--loop` mode an unavailable spool (e.g. the volume has not
+mounted yet at boot) is logged and retried every `--sleep` seconds rather than exiting.
 
 ### Synology Task Scheduler
 
@@ -122,12 +127,12 @@ permission/config errors, then enable the task.
 2. Validates the request: `version` must be `2`, `request_id` must be 32 hex chars and match the filename, `instance` must match the folder, `op` ∈ `junk|edit|restore`, `media_root` must be in `media_roots`, `path` (and `restore_target`) must be safe relative POSIX paths.
 3. Resolves the source inside the mapped NAS media root, rejects symlinks, non-regular files, paths escaping the root, disallowed extensions, and sources already inside `_Junk`/`_Edit` (for junk/edit).
 4. Honours `cancelled/<id>.cancel` (returns `status: "cancelled"` without touching the file).
-5. Writes a journal (`processing/<id>.journal`, state `executing`, chosen destination) before moving, then moves with `os.replace` (atomic same-volume; cross-volume fallback copies to an exclusive temp file, fsync, `os.replace` onto the destination, then unlink — an existing `_Edit` destination is only ever replaced atomically, never deleted by a failed copy):
+5. Writes a journal (`<state_dir>/<instance>/<id>.journal`, state `executing`, chosen destination — file and directory fsynced) before moving, then moves with `os.replace` (atomic same-volume; cross-volume fallback copies to an exclusive temp file, fsync, `os.replace` onto the destination, then unlink — an existing `_Edit` destination is only ever replaced atomically, never deleted by a failed copy). The source and destination directories are fsynced before completion is recorded:
    - `junk`: to `<root>/_Junk/<name>` (collision → `_1`, `_2`, …; never overwrites)
    - `edit`: to `<root>/_Edit/<name>` (overwrites existing regular file; symlink/dir rejected)
    - `restore`: from `_Junk`/`_Edit` back to `restore_target` (parent dirs created; destination must not exist)
-6. Marks the journal `moved`, writes the result atomically into `<instance>/done/` (`completed`/`cancelled`) or `<instance>/failed/` with an error code (`not_found`, `dest_exists`, `path_outside_root`, `symlink_rejected`, `unsupported_media_root`, `unsupported_version`, `instance_mismatch`, `invalid_path`, `already_quarantined`, `unsupported_extension`, `move_failed`, …), and only then removes the request and journal.
-7. If a run is interrupted after the move but before the result is published, the next pass replays the outcome from the journal (state `moved` → `completed`; state `executing` → probe source/destination and finish an interrupted move) instead of misreporting `not_found`. A request whose result could not be written is kept for retry.
+6. Marks the journal `moved`, writes the result atomically into `<instance>/done/` (`completed`/`cancelled`) or `<instance>/failed/` with an error code (`not_found`, `dest_exists`, `path_outside_root`, `symlink_rejected`, `unsupported_media_root`, `unsupported_version`, `instance_mismatch`, `invalid_path`, `already_quarantined`, `unsupported_extension`, `move_failed`, …), and only then removes the request and journal. Results are published world-readable (`0644`) so a separate Home Assistant account can read them; journals stay `0600`.
+7. If a run is interrupted after the move but before the result is published, the next pass replays the outcome from the journal (state `moved` → `completed`; state `executing` → re-validate the paths, check source/destination, and only unlink the source when the destination is verifiably this source's published copy — same inode, or same size+mtime). A request whose result could not be written is kept for retry.
 8. Updates `_state/heartbeat.json`; requests left in `processing/` by an interrupted run are recovered on the next pass.
 
 ### Spool confinement
@@ -135,10 +140,12 @@ permission/config errors, then enable the task.
 Everything the helper reads, writes or deletes under `<spool_root>` is anchored to
 directory descriptors opened with `O_DIRECTORY | O_NOFOLLOW` (Linux). A symlinked
 `<instance>` (or a symlinked `inbox`/`processing`/`done`/`failed`/`cancelled`/`_state`)
-is skipped with an error instead of followed, result/heartbeat/cancel files are only
-accepted or created as regular files, each temporary file is created with
-`O_CREAT | O_EXCL | O_NOFOLLOW`, and retention pruning only removes files named
-`<32-hex>.json` or `<32-hex>.cancel`.
+is skipped with an error instead of followed, request/result/cancel files are opened
+`O_NONBLOCK | O_NOFOLLOW` and rejected unless they are regular files (a FIFO cannot stall
+the pass), each temporary file is created with `O_CREAT | O_EXCL | O_NOFOLLOW`, and
+retention pruning only removes regular files named `<32-hex>.json`/`<32-hex>.cancel` (or
+`<32-hex>.journal` in the private state directory). Recovery journals live outside the
+HA-writable spool share in `state_dir`; a journal planted in `processing/` is ignored.
 
 ## Monitoring
 
