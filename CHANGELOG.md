@@ -23,6 +23,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Direct-mode read-only media shares**: A `PermissionError` in direct mode now returns an error mentioning the read-only share and pointing to `move_mode: spool`; it does not silently fall back.
 
+### Fixed
+
+- **Manifest validation (hassfest)**: Removed `mutagen>=1.47.0` from `manifest.json` requirements. `mutagen` ships as a dependency of Home Assistant itself and must not be listed by a custom integration; the optional `mutagen` import in `video_parser.py` continues to work because Home Assistant provides it.
+
 ## [1.9.2] - 2026-07-28
 
 ### Added
