@@ -31,8 +31,8 @@ cannot alter them (in this deployment: `/volume1/photo/scripts/`).
 ```
 <spool_root>/
   _state/
-    heartbeat.json               # written by the helper every pass (HA reports helper_stale)
-    agent.lock                   # single-instance lock
+    heartbeat.json               # written by the helper every pass (HA reports helper_stale
+                                 # and requires it before queueing: proves the share is mounted)
   <instance>/                    # auto-named by Media Index: <folder>_<full entry id>,
                                  # e.g. PhotoLibrary_01KRSCB3J8A7ZP5GNEPRF3JJJK
     inbox/<id>.json              # HA writes requests here
@@ -42,8 +42,12 @@ cannot alter them (in this deployment: `/volume1/photo/scripts/`).
     failed/<id>.json             # helper results (failed), mode 0644
 
 <state_dir>/                     # private helper state (see state_dir below), NOT on the spool share
+  agent.lock                     # single-instance lock (kept out of the HA-writable share)
   <instance>/<id>.journal        # destination/state journal written before the move, mode 0600
 ```
+
+Helper-created spool folders get mode `0775` and results `0644` explicitly (not filtered by umask)
+so a separate Home Assistant account can write inbox requests and delete processed results.
 
 Several Media Index instances on the same NAS share one `<spool_root>`; each gets its
 own `<instance>` subfolder by configuring the **same** `spool_folder` in every Media
@@ -76,10 +80,10 @@ by default; pass `--config PATH` to use another file.
 | `retention_days` | no | Prune processed result files, cancel markers and stale journals older than this many days (default 30, `0` disables). |
 | `log_file` | no | Log file path (also logs to stderr). |
 | `poll_interval` | no | Default sleep for `--loop` (default 5 seconds). |
-| `state_dir` | no | Private helper state directory for recovery journals (default: `media_index_move_agent_state` next to the config file). It must be **outside** the spool share so Home Assistant cannot write to it; in this deployment `/volume1/photo/scripts/media_index_move_agent_state`. |
+| `state_dir` | no | Private helper state directory for recovery journals and the single-instance lock (default: `media_index_move_agent_state` next to the config file). It must be **outside** the spool share so Home Assistant cannot write to it (a `state_dir` equal to or inside `spool_root` is rejected); in this deployment `/volume1/photo/scripts/media_index_move_agent_state`. |
 | `exiftool` | no | Path to the ExifTool executable used for rating writes (favourites). Optional: when omitted, `exiftool` is looked up on `PATH`. Without a working ExifTool the helper still does moves and restores, advertises `ops` without `rate`, and rejects `rate` requests with `rating_tool_unavailable`. |
 | `rating_extensions` | no | Extensions that may receive a rating write (default `[".jpg", ".jpeg"]`, mirroring direct mode's JPEG-only `write_rating`). |
-| `exiftool_timeout` | no | Seconds before an ExifTool invocation is abandoned (default 60). |
+| `exiftool_timeout` | no | Seconds before an ExifTool invocation is abandoned (default 300; a slow, busy NAS can take a while for a large JPEG). |
 
 To find the NAS path of a media share, open a shell on the NAS and look under
 `/volume1`; the HA `base_folder` of each Media Index entry is shown on its sensor as
@@ -106,7 +110,7 @@ python3 /volume1/photo/scripts/media_index_move_agent.py --config /volume1/photo
 Exit codes: `0` success (including per-request rejections, which are reported in
 `failed/`), `1` spool storage unavailable (`--once` only), `2` invalid configuration.
 An overlapping run exits `0` without doing anything when another pass holds
-`_state/agent.lock`. In `--loop` mode an unavailable spool (e.g. the volume has not
+`<state_dir>/agent.lock`. In `--loop` mode an unavailable spool (e.g. the volume has not
 mounted yet at boot) is logged and retried every `--sleep` seconds rather than exiting.
 
 ### Synology Task Scheduler
@@ -133,12 +137,12 @@ permission/config errors, then enable the task.
 2. Validates the request: `version` must be `2`, `request_id` must be 32 hex chars and match the filename, `instance` must match the folder, `op` ∈ `junk|edit|restore|rate`, `media_root` must be in `media_roots`, `path` (and `restore_target`) must be safe relative POSIX paths.
 3. Resolves the source inside the mapped NAS media root, rejects symlinks, non-regular files, paths escaping the root, disallowed extensions, and sources already inside `_Junk`/`_Edit` (for junk/edit/rate).
 4. Honours `cancelled/<id>.cancel` (returns `status: "cancelled"` without touching the file).
-5. Writes a journal (`<state_dir>/<instance>/<id>.journal`, state `executing`, chosen destination — file and directory fsynced) before moving, then moves with `os.replace` (atomic same-volume; cross-volume fallback copies to an exclusive temp file, fsync, `os.replace` onto the destination, then unlink — an existing `_Edit` destination is only ever replaced atomically, never deleted by a failed copy). The source and destination directories are fsynced before completion is recorded:
+5. Writes a journal (`<state_dir>/<instance>/<id>.journal`, state `executing`, chosen destination — file and directory fsynced) before moving. Destinations are published **without ever replacing an existing file**: `junk` and `restore` use a hard link (atomic, fails if the destination exists) followed by unlinking the source, with a cross-volume fallback that copies to an exclusive temp file and links that into place (or creates the destination with `O_EXCL` on filesystems without hard links). A file another writer creates between planning and publishing is therefore never destroyed: `junk` steps over a taken name with the next `_1`, `_2`, … suffix, `restore` fails with `dest_exists`. Only `edit` replaces an existing destination (`os.replace`, cross-volume via temp + `os.replace`), which is the documented `_Edit` overwrite. The source and destination directories are fsynced before completion is recorded:
    - `junk`: to `<root>/_Junk/<name>` (collision → `_1`, `_2`, …; never overwrites)
    - `edit`: to `<root>/_Edit/<name>` (overwrites existing regular file; symlink/dir rejected)
    - `restore`: from `_Junk`/`_Edit` back to `restore_target` (parent dirs created; destination must not exist)
 6. Marks the journal `moved`, writes the result atomically into `<instance>/done/` (`completed`/`cancelled`) or `<instance>/failed/` with an error code (`not_found`, `dest_exists`, `path_outside_root`, `symlink_rejected`, `unsupported_media_root`, `unsupported_version`, `instance_mismatch`, `invalid_path`, `already_quarantined`, `unsupported_extension`, `move_failed`, …), and only then removes the request and journal. Results are published world-readable (`0644`) so a separate Home Assistant account can read them; journals stay `0600`.
-7. If a run is interrupted after the move but before the result is published, the next pass replays the outcome from the journal (state `moved` → `completed`; state `executing` → re-validate the paths, check source/destination, and only unlink the source when the destination is verifiably this source's published copy — same inode, or same size+mtime). A request whose result could not be written is kept for retry.
+7. If a run is interrupted after the move but before the result is published, the next pass replays the outcome from the journal (state `moved` → `completed`, including for `edit` so a newer file that reappeared at the source cannot overwrite the published `_Edit` copy; state `executing` → re-validate the paths, check source/destination, and only unlink the source when the destination is verifiably this source's published copy — the same inode, or identical contents compared byte for byte). If the destination was published but the source could not be removed, the request and journal are kept so the next pass finishes it instead of reporting a failure. A request whose result could not be written is kept for retry.
 8. Updates `_state/heartbeat.json` (including `ops` and `exiftool_version`); requests left in `processing/` by an interrupted run are recovered on the next pass.
 
 ### Rating writes (`rate`)
@@ -146,7 +150,8 @@ permission/config errors, then enable the task.
 Favourites are stored in the database immediately by Home Assistant; the file's rating tag is written by the helper so the favourite survives a re-index.
 
 - Request fields: `op: "rate"`, `path` (media-relative JPEG), `rating` (`0` = not favourite, `5` = favourite); integer 0–5 accepted.
-- Implemented with ExifTool: `exiftool -overwrite_original_in_place -charset filename=UTF8 -EXIF:Rating=<n> -XMP:Rating=<n> -- <file>`. `-overwrite_original_in_place` rewrites the file in place, so its inode, ownership and permissions are preserved (same effect as direct mode's piexif insert). The file and its folder must be writable by the helper user.
+- Implemented with ExifTool: `exiftool -overwrite_original -charset filename=UTF8 -EXIF:Rating=<n> -XMP:Rating=<n> -- <file>`. `-overwrite_original` publishes the rewritten copy with an atomic rename (the photo's EXIF/XMP blocks change, ownership, permissions and timestamps are kept), so a write that is killed at the timeout can never leave a half-rewritten photo.
+- A stale `<file>_exiftool_tmp` left by an interrupted write is removed before the next attempt (otherwise ExifTool refuses with "Temporary file already exists"); a failed or timed-out attempt also removes its own temp file. The file and its folder must be writable by the helper user.
 - Both EXIF and XMP ratings are written: the integration reads `EXIF:Rating` first and falls back to `XMP:Rating`, so leaving a stale XMP rating would make an unfavourite read back as a favourite.
 - After writing, the helper reads the tags back (`exiftool -j -G0 -EXIF:Rating -XMP:Rating`) and only reports `completed` when both equal the requested value.
 - No journal is written: a rating write moves nothing and repeating it is idempotent.

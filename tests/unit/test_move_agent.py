@@ -15,6 +15,16 @@ try:
     import fcntl  # noqa: F401
 except ImportError:
     sys.modules["fcntl"] = types.ModuleType("fcntl")
+    fcntl = sys.modules["fcntl"]
+
+_HAS_FLOCK = hasattr(fcntl, "flock")
+if not _HAS_FLOCK:
+    # Minimal no-op stub so lock code runs on Windows test hosts (no contention
+    # detection there; the POSIX checks on the NAS cover real flock behaviour).
+    fcntl.LOCK_EX = 2
+    fcntl.LOCK_NB = 4
+    fcntl.LOCK_UN = 8
+    fcntl.flock = lambda fd, op: None
 
 
 def _load_agent():
@@ -116,13 +126,17 @@ args = sys.argv[1:]
 VER = "__VERSION__"
 FAIL = __FAIL__
 ZERO = __ZERO__
+LEAVE_TMP = __LEAVE_TMP__
 if "-ver" in args:
     print(VER)
     sys.exit(0)
+path = args[args.index("--") + 1] if "--" in args else args[-1]
 if FAIL:
+    if LEAVE_TMP:
+        with open(path + "_exiftool_tmp", "w") as fh:
+            fh.write("partial")
     sys.stderr.write("exiftool failed")
     sys.exit(1)
-path = args[args.index("--") + 1] if "--" in args else args[-1]
 sidecar = path + ".rating.json"
 if "-j" in args:
     try:
@@ -146,13 +160,14 @@ with open(sidecar, "w") as fh:
 """
 
 
-def _fake_exiftool(tmp_path, version="13.10", fail=False, store_zero=False):
+def _fake_exiftool(tmp_path, version="13.10", fail=False, store_zero=False, leave_tmp=False):
     """Create an executable fake exiftool that keeps ratings in a sidecar file."""
     impl = tmp_path / "fake_exiftool_impl.py"
     impl.write_text(
         _FAKE_EXIFTOOL.replace("__VERSION__", version)
         .replace("__FAIL__", repr(bool(fail)))
-        .replace("__ZERO__", repr(bool(store_zero))),
+        .replace("__ZERO__", repr(bool(store_zero)))
+        .replace("__LEAVE_TMP__", repr(bool(leave_tmp))),
         encoding="utf-8",
     )
     if os.name == "nt":
@@ -258,6 +273,29 @@ class TestRating:
 
         assert _result(env, "2" * 32, "failed")["error"] == "rating_verify_failed"
 
+    def test_failed_write_removes_exiftool_temp_file(self, env, tmp_path):
+        agent = self._agent(env, _fake_exiftool(tmp_path, fail=True, leave_tmp=True))
+        _write_media(env["media"] / "shot.jpg", "jpeg")
+        _enqueue(env, _rate_payload("4" * 32, "shot.jpg", 5))
+
+        agent.run_once()
+
+        assert _result(env, "4" * 32, "failed")["error"] == "rating_write_failed"
+        # A leftover temp file would make every later attempt fail
+        assert not (env["media"] / "shot.jpg_exiftool_tmp").exists()
+
+    def test_stale_exiftool_temp_file_is_cleaned_before_writing(self, env, tmp_path):
+        agent = self._agent(env, _fake_exiftool(tmp_path))
+        _write_media(env["media"] / "shot.jpg", "jpeg")
+        stale = env["media"] / "shot.jpg_exiftool_tmp"
+        stale.write_text("stale partial rewrite")
+        _enqueue(env, _rate_payload("5" * 32, "shot.jpg", 5))
+
+        stats = agent.run_once()
+
+        assert stats["completed"] == 1
+        assert not stale.exists()
+
     def test_cancelled_rate_is_not_written(self, env, tmp_path):
         agent = self._agent(env, _fake_exiftool(tmp_path))
         _write_media(env["media"] / "shot.jpg", "jpeg")
@@ -343,6 +381,28 @@ class TestLoadConfig:
             "spool_root": str(tmp_path / "spool"),
             "media_roots": {"/media/x": "/volume1/x"},
             "exiftool": "   ",
+        }))
+        with pytest.raises(ValueError):
+            load_config(str(cfg))
+
+    def test_state_dir_inside_spool_root_raises(self, tmp_path):
+        cfg = tmp_path / "c.json"
+        cfg.write_text(json.dumps({
+            "spool_root": str(tmp_path / "spool"),
+            "media_roots": {"/media/x": "/volume1/x"},
+            "state_dir": str(tmp_path / "spool" / "state"),
+        }))
+        with pytest.raises(ValueError):
+            load_config(str(cfg))
+
+    def test_state_dir_equal_to_spool_root_raises(self, tmp_path):
+        cfg = tmp_path / "c.json"
+        spool = tmp_path / "spool"
+        spool.mkdir()
+        cfg.write_text(json.dumps({
+            "spool_root": str(spool),
+            "media_roots": {"/media/x": "/volume1/x"},
+            "state_dir": str(spool),
         }))
         with pytest.raises(ValueError):
             load_config(str(cfg))
@@ -787,6 +847,127 @@ class TestJournalRecovery:
         assert outside.read_text() == "precious"
         assert _result(env, rid, "failed")["error"] == "symlink_rejected"
 
+    def test_recovery_does_not_unlink_source_on_matching_size_and_mtime(self, env):
+        """Identical size and mtime are not proof the destination is our copy."""
+        media = env["media"]
+        rid = _rid("5")
+        src = _write_media(media / "img.jpg", "AAAA")
+        dest = _write_media(media / "_Junk" / "img.jpg", "BBBB")
+        os.utime(dest, ns=(os.stat(src).st_atime_ns, os.stat(src).st_mtime_ns))
+        _enqueue(env, _request_payload(rid, "junk", "img.jpg"), subdir="processing")
+        _journal(env, rid, "executing", "junk", "img.jpg", "_Junk/img.jpg")
+
+        stats = env["agent"].run_once()
+
+        assert stats["completed"] == 1
+        # Unrelated destination untouched, source moved to the next free name
+        assert dest.read_text() == "BBBB"
+        assert (media / "_Junk" / "img_1.jpg").read_text() == "AAAA"
+        assert not src.exists()
+        assert _result(env, rid)["dest_path"] == "_Junk/img_1.jpg"
+
+    def test_edit_recovery_replays_moved_journal_when_source_reappears(self, env):
+        """A moved edit is published: a file that reappeared at the source must
+        not overwrite the edited copy in _Edit."""
+        media = env["media"]
+        rid = _rid("6")
+        edited = _write_media(media / "_Edit" / "img.jpg", "edited")
+        new_src = _write_media(media / "img.jpg", "newer original")
+        _enqueue(env, _request_payload(rid, "edit", "img.jpg"), subdir="processing")
+        _journal(env, rid, "moved", "edit", "img.jpg", "_Edit/img.jpg")
+
+        stats = env["agent"].run_once()
+
+        assert stats["completed"] == 1
+        assert edited.read_text() == "edited"
+        assert new_src.read_text() == "newer original"
+        assert _result(env, rid)["dest_path"] == "_Edit/img.jpg"
+
+
+# ─── destination races ───────────────────────────────────────────────────────
+
+
+class TestDestinationRaces:
+    def test_junk_destination_created_after_plan_is_not_overwritten(self, env, monkeypatch):
+        media = env["media"]
+        rid = _rid("7")
+        src = _write_media(media / "img.jpg", "ours")
+        other = _write_media(media / "_Junk" / "img.jpg", "theirs")
+        agent = env["agent"]
+        real_plan = agent._plan
+
+        def racing_plan(op, nas_root, media_root, request):
+            planned = real_plan(op, nas_root, media_root, request)
+            _write_media(media / "_Junk" / "img.jpg", "theirs")  # writer wins the race
+            return planned
+
+        monkeypatch.setattr(agent, "_plan", racing_plan)
+        _enqueue(env, _request_payload(rid, "junk", "img.jpg"))
+
+        stats = agent.run_once()
+
+        assert stats["completed"] == 1
+        assert other.read_text() == "theirs"
+        assert (media / "_Junk" / "img_1.jpg").read_text() == "ours"
+        assert not src.exists()
+        assert _result(env, rid)["dest_path"] == "_Junk/img_1.jpg"
+
+    def test_restore_target_created_after_plan_fails_without_overwrite(self, env, monkeypatch):
+        media = env["media"]
+        rid = _rid("8")
+        quarantined = _write_media(media / "_Junk" / "img.jpg", "quarantined")
+        agent = env["agent"]
+        real_plan = agent._plan
+
+        def racing_plan(op, nas_root, media_root, request):
+            planned = real_plan(op, nas_root, media_root, request)
+            _write_media(media / "img.jpg", "new file")
+            return planned
+
+        monkeypatch.setattr(agent, "_plan", racing_plan)
+        _enqueue(env, _request_payload(rid, "restore", "_Junk/img.jpg", restore_target="img.jpg"))
+
+        stats = agent.run_once()
+
+        assert stats["failed"] == 1
+        assert _result(env, rid, "failed")["error"] == "dest_exists"
+        assert (media / "img.jpg").read_text() == "new file"
+        assert quarantined.read_text() == "quarantined"
+
+    def test_published_move_with_stuck_source_is_retried_not_failed(self, env, monkeypatch):
+        """When the destination is published but the source cannot be removed the
+        request and journal stay for the next pass instead of being failed."""
+        media = env["media"]
+        rid = _rid("9")
+        src = _write_media(media / "img.jpg", "data")
+        _enqueue(env, _request_payload(rid, "junk", "img.jpg"))
+        real_unlink = os.unlink
+        state = {"failed": False}
+
+        def flaky_unlink(path, *args, **kwargs):
+            if not state["failed"] and str(path) == str(src):
+                state["failed"] = True
+                raise OSError(errno.EACCES, "busy", str(path))
+            return real_unlink(path, *args, **kwargs)
+
+        monkeypatch.setattr(_agent_mod.os, "unlink", flaky_unlink)
+        agent = env["agent"]
+
+        first = agent.run_once()
+        assert first["completed"] == 0 and first["failed"] == 0
+        assert not (env["instance_dir"] / "done" / f"{rid}.json").exists()
+        assert not (env["instance_dir"] / "failed" / f"{rid}.json").exists()
+        assert (env["instance_dir"] / "processing" / f"{rid}.json").exists()
+        assert (env["state_dir"] / f"{rid}.journal").exists()
+        assert src.read_text() == "data"
+
+        monkeypatch.setattr(_agent_mod.os, "unlink", real_unlink)
+        second = agent.run_once()
+        assert second["completed"] == 1
+        assert _result(env, rid)["dest_path"] == "_Junk/img.jpg"
+        assert (media / "_Junk" / "img.jpg").read_text() == "data"
+        assert not src.exists()
+
 
 # ─── cross-volume moves ──────────────────────────────────────────────────────
 
@@ -940,10 +1121,32 @@ class TestStorageAndSpecialFiles:
         assert not src.exists()
         assert _result(env, _rid("a"))["dest_path"] == "_Junk/img.jpg"
 
-    def test_lock_acquire_raises_for_missing_spool(self, tmp_path):
-        lock = _agent_mod.InstanceLock(str(tmp_path / "missing_spool"))
+    def test_lock_acquire_raises_for_unusable_state_dir(self, tmp_path):
+        blocker = tmp_path / "state"
+        blocker.write_text("not a directory")
+        lock = _agent_mod.InstanceLock(str(blocker))
         with pytest.raises(OSError):
             lock.acquire()
+
+    def test_lock_lives_outside_the_spool_share(self, env, tmp_path):
+        lock = _agent_mod.InstanceLock(str(env["config"]["state_dir"]))
+        assert lock.acquire()
+        try:
+            # No lock file is created anywhere inside the HA-writable spool share
+            found = (
+                os.listdir(env["spool"] / "_state")
+                if (env["spool"] / "_state").exists()
+                else []
+            )
+            assert _agent_mod.LOCK_FILE not in found
+            assert (env["config"]["state_dir"] and os.path.exists(
+                os.path.join(env["config"]["state_dir"], _agent_mod.LOCK_FILE)
+            ))
+            if _HAS_FLOCK:
+                other = _agent_mod.InstanceLock(str(env["config"]["state_dir"]))
+                assert other.acquire() is False
+        finally:
+            lock.release()
 
     def test_main_once_reports_unavailable_storage(self, tmp_path):
         cfg = tmp_path / "config.json"

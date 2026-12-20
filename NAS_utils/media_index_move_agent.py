@@ -17,11 +17,15 @@ Spool layout (one root per NAS, one subfolder per Media Index instance):
     <spool_root>/<instance>/failed/<request_id>.json
     <spool_root>/<instance>/cancelled/<request_id>.cancel
     <state_dir>/<instance>/<request_id>.journal     # private helper state
+    <state_dir>/agent.lock                          # single-instance lock
 
 All spool I/O is anchored to no-follow directory descriptors, the request is only
 removed after its result is durably published, and the journal written before a
-move lets an interrupted run replay the real outcome. Journals live in
-``state_dir`` (outside the Home Assistant-writable spool share).
+move lets an interrupted run replay the real outcome. Journals and the instance
+lock live in ``state_dir`` (outside the Home Assistant-writable spool share).
+Moves other than ``edit`` publish the destination without ever replacing an
+existing file (hard link / exclusive create), so a file that appears between
+planning and publishing is never destroyed.
 
 Rating writes ("rate" op) are done with ExifTool (``exiftool`` config entry, or
 on PATH) and advertised in the heartbeat's ``ops`` list; without ExifTool those
@@ -50,7 +54,7 @@ REQUEST_VERSION = 2
 MOVE_OPS = ("junk", "edit", "restore")
 RATE_OP = "rate"
 DEFAULT_RATING_EXTENSIONS = [".jpg", ".jpeg"]
-DEFAULT_EXIFTOOL_TIMEOUT = 60.0
+DEFAULT_EXIFTOOL_TIMEOUT = 300.0
 
 INBOX = "inbox"
 PROCESSING = "processing"
@@ -72,6 +76,7 @@ _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 _O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
 _O_BINARY = getattr(os, "O_BINARY", 0)
 _O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+_ENOTSUP = getattr(errno, "ENOTSUP", errno.EOPNOTSUPP)
 
 # All helper I/O below the spool root is anchored to directory descriptors
 # opened with O_DIRECTORY | O_NOFOLLOW, so a spool writer (Home Assistant) cannot
@@ -100,12 +105,20 @@ def utc_now():
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+class SpoolUnavailable(OSError):
+    """The spool share is not reachable (missing mount, permissions, ...)."""
+
+
 class RequestError(Exception):
     """A request was rejected; error_code is reported back to Home Assistant."""
 
-    def __init__(self, code, message=None):
+    def __init__(self, code, message=None, retry=False):
         self.code = code
         self.message = message or code
+        # retry=True means the filesystem state is half-done (destination already
+        # published): keep the request and journal so the next pass recovers it
+        # instead of reporting the request failed.
+        self.retry = retry
         super().__init__("%s: %s" % (code, self.message))
 
 
@@ -170,6 +183,11 @@ def load_config(path):
         state_dir = os.path.join(
             os.path.dirname(os.path.abspath(path)), DEFAULT_STATE_DIR_NAME
         )
+    if _is_within(os.path.realpath(state_dir), os.path.realpath(spool_root)):
+        raise ValueError(
+            "state_dir must be outside spool_root: the spool share is writable by "
+            "Home Assistant and cannot hold private helper state"
+        )
 
     return {
         "spool_root": spool_root,
@@ -209,6 +227,21 @@ def _validate_rel(rel_path):
     return parts
 
 
+def _fchmod(fd, mode):
+    """Set an explicit mode on an fd (creation modes are filtered by umask)."""
+    try:
+        os.fchmod(fd, mode)
+    except (AttributeError, OSError, NotImplementedError):
+        pass
+
+
+def _chmod_path(path, mode):
+    try:
+        os.chmod(path, mode)
+    except (AttributeError, OSError, NotImplementedError):
+        pass
+
+
 class SafeDir:
     """Directory handle confined to the spool tree (no symlink traversal)."""
 
@@ -226,20 +259,29 @@ class SafeDir:
             raise NotADirectoryError(errno.ENOTDIR, "not a directory", path)
         return cls(path=path)
 
-    def open_child(self, name, create=False):
-        """Open a direct subdirectory without following a symlink."""
+    def open_child(self, name, create=False, mode=0o775):
+        """Open a direct subdirectory without following a symlink.
+
+        Directories the helper creates get an explicit ``mode`` (not the umask
+        filtered one) so a separate Home Assistant account sharing the spool
+        share keeps access; private journal folders pass 0o700.
+        """
         if self._fd is not None:
             flags = os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC
+            created = False
             try:
                 fd = os.open(name, flags, dir_fd=self._fd)
             except FileNotFoundError:
                 if not create:
                     raise
                 try:
-                    os.mkdir(name, 0o755, dir_fd=self._fd)
+                    os.mkdir(name, mode, dir_fd=self._fd)
+                    created = True
                 except FileExistsError:
                     pass
                 fd = os.open(name, flags, dir_fd=self._fd)
+            if created:
+                _fchmod(fd, mode)
             child_path = os.path.join(self._path, name) if self._path else None
             return SafeDir(path=child_path, fd=fd)
         path = os.path.join(self._path, name)
@@ -249,6 +291,7 @@ class SafeDir:
             if not create:
                 raise FileNotFoundError(errno.ENOENT, "no such directory", path)
             os.mkdir(path)
+            _chmod_path(path, mode)
         if not os.path.isdir(path):
             raise NotADirectoryError(errno.ENOTDIR, "not a directory", path)
         return SafeDir(path=path)
@@ -361,6 +404,7 @@ class SafeDir:
             if tmp is None:
                 raise OSError(errno.EEXIST, "could not create temporary file", name)
             try:
+                _fchmod(fd, mode)
                 with os.fdopen(fd, "wb") as fh:
                     fh.write(data)
                     fh.flush()
@@ -445,6 +489,11 @@ class MoveAgent:
                 os.path.dirname(os.path.abspath(__file__)), DEFAULT_STATE_DIR_NAME
             )
         )
+        if _is_within(os.path.realpath(self.state_dir), os.path.realpath(self.spool_root)):
+            raise ValueError(
+                "state_dir must be outside spool_root: the spool share is writable by "
+                "Home Assistant and cannot hold private helper state"
+            )
         self.exiftool = config.get("exiftool") or None
         self.rating_extensions = set(
             config.get("rating_extensions", DEFAULT_RATING_EXTENSIONS)
@@ -527,7 +576,7 @@ class MoveAgent:
             root = SafeDir.open(self.spool_root)
         except OSError as err:
             LOG.error("Cannot open spool root %s: %s", self.spool_root, err)
-            return stats
+            raise SpoolUnavailable(err)
         with root:
             self._write_heartbeat(root, "running", stats)
             try:
@@ -671,8 +720,9 @@ class MoveAgent:
         """
         if not os.path.isdir(self.state_dir):
             os.makedirs(self.state_dir, mode=0o700, exist_ok=True)
+            _chmod_path(self.state_dir, 0o700)
         with SafeDir.open(self.state_dir) as state_root:
-            return state_root.open_child(instance, create=True)
+            return state_root.open_child(instance, create=True, mode=0o700)
 
     def _prune_orphan_journals(self, processing_dir, journal_dir):
         """Remove journals whose request is gone (outcome was already published)."""
@@ -850,7 +900,13 @@ class MoveAgent:
             }
             # Journal is durable (file + directory fsynced) before the move starts.
             journal_dir.write_json(request_id + JOURNAL_SUFFIX, journal, mode=0o600)
-            self._perform(src, dest)
+            final_dest = self._perform(op, src, dest)
+            if final_dest != dest:
+                # A _Junk name was taken between planning and publishing
+                dest_rel = os.path.relpath(final_dest, os.path.realpath(nas_root)).replace(
+                    os.sep, "/"
+                )
+                journal["dest"] = dest_rel
             journal["state"] = "moved"
             journal["updated_at"] = utc_now()
             journal_dir.write_json(request_id + JOURNAL_SUFFIX, journal, mode=0o600)
@@ -865,6 +921,14 @@ class MoveAgent:
             return published
 
         except RequestError as err:
+            if err.retry and self._has_journal(journal_dir, request_id):
+                # Destination is published but the move is not finished; keep the
+                # request and journal so the next pass completes it.
+                LOG.warning(
+                    "Deferring request %s (%s) for recovery: %s %s",
+                    request_id, op or "?", err.code, err.message,
+                )
+                return False
             LOG.warning(
                 "Rejected request %s (%s): %s %s", request_id, op or "?", err.code, err.message,
             )
@@ -932,22 +996,41 @@ class MoveAgent:
         return False
 
     def _perform_rate(self, src, rating):
-        """Write EXIF and XMP Rating in place (same inode) and verify the read-back.
+        """Write EXIF and XMP Rating and verify the read-back.
 
         Both groups are written explicitly: the integration's extractor reads
         EXIF:Rating but falls back to XMP:Rating, so a stale XMP rating would make
-        an unfavourite (0) read back as a favourite. ``-overwrite_original_in_place``
-        mirrors direct mode's piexif insert: the file is rewritten in place rather
-        than replaced, keeping its inode, ownership and permissions.
+        an unfavourite (0) read back as a favourite. ``-overwrite_original``
+        publishes exiftool's rewritten copy with an atomic rename, so a write that
+        is interrupted (e.g. killed at the timeout) leaves the original photo
+        intact; exiftool keeps ownership, permissions and timestamps.
         """
-        rc, out, err = self._run_exiftool([
-            "-overwrite_original_in_place",
+        tmp_name = src + "_exiftool_tmp"
+        # A write killed mid-flight leaves exiftool's temp file behind, which makes
+        # every later attempt fail with "Temporary file already exists". The
+        # helper holds the single-instance lock, so the stale temp is ours to drop.
+        if os.path.lexists(tmp_name):
+            try:
+                os.unlink(tmp_name)
+                LOG.info("Removed stale exiftool temp file %s", tmp_name)
+            except OSError as err:
+                raise RequestError(
+                    "rating_write_failed", "cannot remove stale exiftool temp file: %s" % err
+                )
+        args = [
+            "-overwrite_original",
             "-charset", "filename=UTF8",
             "-EXIF:Rating=%d" % rating,
             "-XMP:Rating=%d" % rating,
             "--", src,
-        ])
+        ]
+        try:
+            rc, out, err = self._run_exiftool(args)
+        except RequestError:
+            self._remove_exiftool_tmp(tmp_name)
+            raise
         if rc != 0:
+            self._remove_exiftool_tmp(tmp_name)
             raise RequestError(
                 "rating_write_failed",
                 "exiftool exit %s: %s" % (rc, (err or out).strip()[:200]),
@@ -985,6 +1068,15 @@ class MoveAgent:
             )
         except (TypeError, ValueError):
             return False
+
+    @staticmethod
+    def _remove_exiftool_tmp(tmp_name):
+        if not os.path.lexists(tmp_name):
+            return
+        try:
+            os.unlink(tmp_name)
+        except OSError as err:
+            LOG.warning("Could not remove exiftool temp file %s: %s", tmp_name, err)
 
     def _recover_from_journal(self, journal, request):
         """Return ("completed", dest_rel) / ("failed", code) for an interrupted
@@ -1026,8 +1118,10 @@ class MoveAgent:
         src_exists = os.path.lexists(src)
         dest_exists = os.path.lexists(dest)
         if op == "edit":
-            # Overwriting _Edit is idempotent: re-execute while the source exists.
-            if not src_exists and dest_exists:
+            # A journal already marked moved means this source was published: a
+            # source that exists again is a different file and must not overwrite
+            # the _Edit copy. Otherwise overwriting _Edit is idempotent.
+            if dest_exists and (state == "moved" or not src_exists):
                 return ("completed", dest_rel)
             return None
         if not dest_exists:
@@ -1035,7 +1129,8 @@ class MoveAgent:
         if state == "moved" or not src_exists:
             return ("completed", dest_rel)
         # Source and destination both exist: finish the move only when the
-        # destination is verifiably this source's published copy.
+        # destination is verifiably this source's published copy (same inode or
+        # identical content); never unlink a source on metadata alone.
         if not self._same_file(src, dest):
             LOG.warning(
                 "Journal destination %s does not match source %s; re-planning",
@@ -1086,7 +1181,11 @@ class MoveAgent:
 
     @staticmethod
     def _same_file(a, b):
-        """True when b looks like a published copy of a (same inode, or same size+mtime)."""
+        """True when b is a published copy of a (same inode, or identical bytes).
+
+        Size and mtime are not evidence of identity: an unrelated file can share
+        them, and unlinking the source on that basis would lose its contents.
+        """
         try:
             sa = os.stat(a)
             sb = os.stat(b)
@@ -1094,7 +1193,19 @@ class MoveAgent:
             return False
         if (sa.st_dev, sa.st_ino) == (sb.st_dev, sb.st_ino):
             return True
-        return sa.st_size == sb.st_size and sa.st_mtime_ns == sb.st_mtime_ns
+        if sa.st_size != sb.st_size:
+            return False
+        try:
+            with open(a, "rb") as fa, open(b, "rb") as fb:
+                while True:
+                    chunk_a = fa.read(1024 * 1024)
+                    chunk_b = fb.read(1024 * 1024)
+                    if chunk_a != chunk_b:
+                        return False
+                    if not chunk_a:
+                        return True
+        except OSError:
+            return False
 
     def _plan(self, op, nas_root, media_root, request):
         """Validate the request and resolve (src, dest, dest_rel) without moving."""
@@ -1199,22 +1310,159 @@ class MoveAgent:
             counter += 1
         return candidate
 
-    def _perform(self, src, dest):
+    def _fsync_dirs(self, src, dest):
+        """Media directory changes must be durable before completion is reported."""
+        _fsync_dir(os.path.dirname(dest))
+        _fsync_dir(os.path.dirname(src))
+
+    def _perform(self, op, src, dest):
+        """Move src to dest; only 'edit' may replace an existing destination.
+
+        Returns the final destination (a _Junk name taken by another writer
+        between planning and publishing is stepped over with a fresh suffix).
+        """
+        if op == "edit":
+            self._replace(src, dest)
+            return dest
+        for attempt in range(8):
+            try:
+                self._publish_exclusive(src, dest)
+                return dest
+            except FileExistsError:
+                if op != "junk":
+                    raise RequestError("dest_exists", "destination exists: %s" % dest)
+                dest = self._unique_destination(os.path.dirname(dest), os.path.basename(src))
+                LOG.info("Destination taken during publish; trying %s", os.path.basename(dest))
+        raise RequestError("move_failed", "no free destination name for %s" % os.path.basename(src))
+
+    def _replace(self, src, dest):
+        """Move src over dest, replacing an existing destination atomically."""
         try:
-            # os.replace overwrites atomically (used by 'edit'); callers ensure no
-            # existing destination for junk/restore moves.
             os.replace(src, dest)
         except OSError as err:
             if err.errno != errno.EXDEV:
                 raise RequestError("move_failed", str(err))
-            self._copy_then_unlink(src, dest)
+            self._copy_replace_then_unlink(src, dest)
             return
-        # Media directory changes must be durable before completion is reported.
-        _fsync_dir(os.path.dirname(dest))
-        _fsync_dir(os.path.dirname(src))
+        self._fsync_dirs(src, dest)
 
-    def _copy_then_unlink(self, src, dest):
-        """Cross-volume move: copy to an exclusive temp file, fsync, publish, unlink.
+    def _publish_exclusive(self, src, dest):
+        """Publish src at dest without ever replacing an existing file.
+
+        os.link fails with FileExistsError when dest exists, so a file another
+        writer creates between planning and publishing is never destroyed.
+        """
+        try:
+            os.link(src, dest)
+        except FileExistsError:
+            raise
+        except OSError as err:
+            if err.errno == errno.EXDEV:
+                self._copy_publish_exclusive(src, dest)
+                return
+            if err.errno in (errno.EPERM, errno.EOPNOTSUPP, _ENOTSUP):
+                # Filesystem without hard links: best-effort non-replacing move
+                LOG.warning("Hard links unsupported for %s; falling back to rename", dest)
+                if os.path.lexists(dest):
+                    raise FileExistsError(errno.EEXIST, "destination exists", dest)
+                os.replace(src, dest)
+                self._fsync_dirs(src, dest)
+                return
+            raise RequestError("move_failed", str(err))
+        try:
+            os.unlink(src)
+        except OSError as err:
+            # Take the published link back so the move can be retried cleanly
+            try:
+                os.unlink(dest)
+            except OSError:
+                pass
+            raise RequestError(
+                "move_failed", "linked destination but could not remove source: %s" % err,
+                retry=True,
+            )
+        self._fsync_dirs(src, dest)
+
+    def _copy_publish_exclusive(self, src, dest):
+        """Cross-volume publish without replacing an existing destination.
+
+        The copy is written to an exclusive temp file in the destination folder,
+        fsynced, then hard-linked into place (link is atomic and fails on EEXIST);
+        only then is the source removed.
+        """
+        directory = os.path.dirname(dest)
+        tmp = None
+        try:
+            with open(src, "rb") as in_fh:
+                tmp, out_fd = _create_temp_file(directory, os.path.basename(dest))
+                with os.fdopen(out_fd, "wb") as out_fh:
+                    shutil.copyfileobj(in_fh, out_fh, 1024 * 1024)
+                    out_fh.flush()
+                    os.fsync(out_fh.fileno())
+            try:
+                shutil.copystat(src, tmp)
+            except OSError:
+                pass
+            try:
+                os.link(tmp, dest)
+            except FileExistsError:
+                raise
+            except OSError as err:
+                if err.errno not in (errno.EPERM, errno.EOPNOTSUPP, _ENOTSUP):
+                    raise RequestError("move_failed", str(err))
+                # No hard links here either: copy straight into an exclusive dest
+                self._copy_to_exclusive_dest(src, dest)
+                tmp_done = tmp
+                tmp = None
+                try:
+                    os.unlink(tmp_done)
+                except OSError:
+                    pass
+                _fsync_dir(directory)
+                self._unlink_source(src)
+                return
+            _fsync_dir(directory)
+        except FileExistsError:
+            raise
+        except RequestError:
+            raise
+        except OSError as err:
+            raise RequestError("move_failed", str(err))
+        finally:
+            if tmp is not None:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+        self._unlink_source(src)
+
+    def _copy_to_exclusive_dest(self, src, dest):
+        """Copy src into a destination created with O_EXCL (never replaces)."""
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW | _O_CLOEXEC | _O_BINARY
+        try:
+            fd = os.open(dest, flags, 0o600)
+        except FileExistsError:
+            raise
+        except OSError as err:
+            raise RequestError("move_failed", str(err))
+        try:
+            with open(src, "rb") as in_fh, os.fdopen(fd, "wb") as out_fh:
+                shutil.copyfileobj(in_fh, out_fh, 1024 * 1024)
+                out_fh.flush()
+                os.fsync(out_fh.fileno())
+            try:
+                shutil.copystat(src, dest)
+            except OSError:
+                pass
+        except OSError as err:
+            try:
+                os.unlink(dest)
+            except OSError:
+                pass
+            raise RequestError("move_failed", str(err))
+
+    def _copy_replace_then_unlink(self, src, dest):
+        """Cross-volume move that may replace dest (used by 'edit').
 
         Only the temporary file is ever cleaned up on failure; an existing
         destination (e.g. a previous _Edit file) is replaced atomically by
@@ -1244,12 +1492,18 @@ class MoveAgent:
                     os.unlink(tmp)
                 except OSError:
                     pass
+        self._unlink_source(src)
+
+    def _unlink_source(self, src):
         try:
             os.unlink(src)
             _fsync_dir(os.path.dirname(src))
         except OSError as err:
+            # Destination is already published: keep the request and journal so a
+            # later pass finishes removing the source instead of failing the move.
             raise RequestError(
-                "move_failed", "copied to destination but could not remove source: %s" % err
+                "move_failed", "copied to destination but could not remove source: %s" % err,
+                retry=True,
             )
 
     # ─── results / heartbeat / retention ─────────────────────────────────────
@@ -1380,11 +1634,16 @@ class MoveAgent:
 
 
 class InstanceLock:
-    """Single-instance lock so overlapping scheduled runs cannot race."""
+    """Single-instance lock so overlapping scheduled runs cannot race.
 
-    def __init__(self, spool_root):
-        self.spool_root = spool_root
-        self._state_dir = None
+    The lock lives in the private ``state_dir`` (outside the Home Assistant
+    writable spool share): a spool writer could otherwise rename/recreate a
+    lock directory inside the share and let a second helper run concurrently.
+    """
+
+    def __init__(self, state_dir):
+        self.state_dir = state_dir
+        self._lock_dir = None
         self._handle = None
 
     def acquire(self):
@@ -1394,25 +1653,24 @@ class InstanceLock:
         OSError when the lock storage itself is unreachable (missing volume,
         permissions, ...) so the caller can distinguish contention from failure.
         """
-        root = SafeDir.open(self.spool_root)
+        if not os.path.isdir(self.state_dir):
+            os.makedirs(self.state_dir, mode=0o700, exist_ok=True)
+            _chmod_path(self.state_dir, 0o700)
+        lock_dir = SafeDir.open(self.state_dir)
         try:
-            state_dir = root.open_child(STATE_DIR, create=True)
-        finally:
-            root.close()
-        try:
-            handle = state_dir.open_lock_file(LOCK_FILE)
+            handle = lock_dir.open_lock_file(LOCK_FILE)
         except BaseException:
-            state_dir.close()
+            lock_dir.close()
             raise
         try:
             fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError as err:
             handle.close()
-            state_dir.close()
+            lock_dir.close()
             if err.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
                 return False
             raise
-        self._state_dir = state_dir
+        self._lock_dir = lock_dir
         self._handle = handle
         return True
 
@@ -1423,9 +1681,9 @@ class InstanceLock:
                 fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
             finally:
                 handle.close()
-        state_dir, self._state_dir = self._state_dir, None
-        if state_dir is not None:
-            state_dir.close()
+        lock_dir, self._lock_dir = self._lock_dir, None
+        if lock_dir is not None:
+            lock_dir.close()
 
 
 def setup_logging(level, log_file=None):
@@ -1475,7 +1733,7 @@ def main(argv=None):
     setup_logging(level, args.log_file or config.get("log_file"))
 
     agent = MoveAgent(config)
-    lock = InstanceLock(agent.spool_root)
+    lock = InstanceLock(agent.state_dir)
     loop_mode = args.loop or not args.once
     sleep_s = args.sleep if args.sleep is not None else config.get("poll_interval", 5)
 
@@ -1491,6 +1749,9 @@ def main(argv=None):
         try:
             agent.run_once()
             return 0
+        except SpoolUnavailable as err:
+            LOG.error("Spool storage %s is unavailable: %s", agent.spool_root, err)
+            return 1
         finally:
             lock.release()
 
@@ -1503,6 +1764,8 @@ def main(argv=None):
                 else:
                     try:
                         agent.run_once()
+                    except SpoolUnavailable as err:
+                        LOG.error("Spool storage %s is unavailable: %s", agent.spool_root, err)
                     except Exception as err:  # noqa: BLE001 - keep the loop alive
                         LOG.exception("Error during pass: %s", err)
                     finally:

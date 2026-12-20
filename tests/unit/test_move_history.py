@@ -244,29 +244,37 @@ class TestPendingCountsAndSweep:
         assert [r["move_reason"] for r in stale] == ["restore"]
         assert stale[0]["id"] != source_id
 
-    async def test_count_outstanding_moves_counts_unsettled_requests(self, cache):
+    async def test_count_outstanding_moves_counts_active_requests(self, cache):
         source_id = await _insert(cache, "/media/a.jpg", "/media/_Junk/a.jpg", "junk", "restore_pending")
         await cache.record_file_move(
             "/media/a.jpg", "/media/a.jpg", "restore",
             request_id="1" * 32, status=MOVE_STATUS_RESTORE_PENDING,
             source_move_id=source_id,
         )
-        # Direct-mode row (no request id) is never outstanding
-        await cache.record_file_move("/media/b.jpg", "/media/_Junk/b.jpg", "junk")
-        # A locally cancelled request that the helper has not answered yet is still
-        # outstanding: it may still execute from the old spool later.
         await cache.record_file_move(
-            "/media/c.jpg", "/media/_Junk/c.jpg", "junk",
+            "/media/b.jpg", "/media/_Junk/b.jpg", "junk",
+            request_id="4" * 32, status=MOVE_STATUS_PENDING,
+        )
+        # Direct-mode row (no request id) is never outstanding
+        await cache.record_file_move("/media/c.jpg", "/media/_Junk/c.jpg", "junk")
+        # Locally cancelled or timed-out requests no longer block a backend
+        # change (a late helper result still reconciles and settles them)
+        await cache.record_file_move(
+            "/media/d.jpg", "/media/_Junk/d.jpg", "junk",
             request_id="2" * 32, status=MOVE_STATUS_CANCELLED,
+        )
+        await cache.record_file_move(
+            "/media/e.jpg", "/media/_Junk/e.jpg", "junk",
+            request_id="5" * 32, status=MOVE_STATUS_FAILED,
         )
         # A settled (helper-acknowledged) request is not outstanding
         await cache.record_file_move(
-            "/media/d.jpg", "/media/_Junk/d.jpg", "junk",
+            "/media/f.jpg", "/media/_Junk/f.jpg", "junk",
             request_id="3" * 32, status=MOVE_STATUS_COMPLETED, settled=1,
         )
         assert await cache.count_outstanding_moves() == 2
 
-        assert await cache.mark_move_settled(request_id="2" * 32)
+        assert await cache.mark_move_settled(request_id="4" * 32)
         assert await cache.count_outstanding_moves() == 1
 
     async def test_settled_defaults_and_update(self, cache):
@@ -429,6 +437,35 @@ class TestSnapshotAndClaims:
         assert await cache.add_file(_file_data("/media/a.jpg")) > 0
         # But it is an outstanding helper request
         assert await cache.count_outstanding_moves() == 1
+
+    async def test_claim_move_and_record_restore_is_atomic(self, cache):
+        source_id = await _insert(cache, "/media/a.jpg", "/media/_Junk/a.jpg", "junk", "completed")
+        request_id = "a1" * 16
+        assert await cache.claim_move_and_record_restore(source_id, "/media/a.jpg", request_id)
+        source = await cache.get_move_by_id(source_id)
+        assert source["status"] == "restore_pending"
+        restore = await cache.get_move_by_request_id(request_id)
+        assert restore["move_reason"] == "restore"
+        assert restore["source_move_id"] == source_id
+        # A second claim is refused and records nothing
+        assert not await cache.claim_move_and_record_restore(
+            source_id, "/media/a.jpg", "a2" * 16
+        )
+        assert await cache.get_move_by_request_id("a2" * 16) is None
+
+    async def test_has_pending_move_is_indexed_single_path_check(self, cache):
+        await cache.record_file_move(
+            "/media/a.jpg", "/media/_Junk/a.jpg", "junk",
+            request_id="a3" * 16, status=MOVE_STATUS_PENDING,
+        )
+        await cache.record_file_move(
+            "/media/b.jpg", "/media/b.jpg", "rate",
+            request_id="a4" * 16, status=MOVE_STATUS_PENDING,
+        )
+        assert await cache.has_pending_move("/media/a.jpg") is True
+        # Rating writes are not moves
+        assert await cache.has_pending_move("/media/b.jpg") is False
+        assert await cache.has_pending_move("/media/c.jpg") is False
 
     async def test_failed_rate_rows_not_counted_as_failed_moves(self, cache):
         await cache.record_file_move(

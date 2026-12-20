@@ -265,21 +265,53 @@ def spool_instance_dir_name(entry_id: str, base_folder: str) -> str:
     return f"{slug}_{entry_id}"
 
 
+def _require_spool_sentinel(root: Path) -> None:
+    """Refuse a spool root that carries no helper heartbeat.
+
+    A mounted NAS share always holds ``_state/heartbeat.json`` written by the
+    helper. An unmounted share can leave an empty mountpoint directory behind,
+    and queueing requests into it would silently lose them once the share is
+    mounted over it.
+    """
+    if not root.is_dir():
+        raise FileNotFoundError(f"spool folder does not exist: {root}")
+    heartbeat = root / SPOOL_STATE_DIR / SPOOL_HEARTBEAT_FILE
+    if not heartbeat.is_file():
+        raise FileNotFoundError(
+            f"spool folder {root} has no helper heartbeat "
+            f"({SPOOL_STATE_DIR}/{SPOOL_HEARTBEAT_FILE}): the share may not be mounted, "
+            "or the NAS helper has not run yet"
+        )
+
+
+def _make_shared_dir(path: Path) -> None:
+    """Create a spool directory writable by both HA and the helper account.
+
+    The mode is set explicitly (umask may be 077) so a separate helper account
+    sharing the spool can write inbox requests and remove processed results.
+    """
+    path.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(path, 0o775)
+    except OSError:
+        pass
+
+
 def prepare_spool_root(spool_root: str, instance_name: str) -> None:
     """Create the instance spool directories HA writes to and verify they are writable.
 
-    The shared spool root (normally a mounted NAS share) must already exist: if
-    it is missing (share not mounted yet), creating it locally would queue
-    requests somewhere the NAS helper never sees.
+    The shared spool root (normally a mounted NAS share) must already exist and
+    carry the helper's heartbeat; creating it locally would queue requests
+    somewhere the NAS helper never sees.
     """
     root = Path(spool_root)
-    if not root.is_dir():
-        raise FileNotFoundError(f"spool_folder does not exist: {spool_root}")
+    _require_spool_sentinel(root)
     instance_root = root / instance_name
     inbox = instance_root / SPOOL_INBOX_DIR
     cancelled = instance_root / SPOOL_CANCELLED_DIR
-    inbox.mkdir(parents=True, exist_ok=True)
-    cancelled.mkdir(parents=True, exist_ok=True)
+    _make_shared_dir(instance_root)
+    _make_shared_dir(inbox)
+    _make_shared_dir(cancelled)
     probe = inbox / ".ha_write_test"
     with open(probe, "w", encoding="utf-8") as fh:
         fh.write("ok")
@@ -509,15 +541,15 @@ class SpoolMover(FileMover):
     def _ensure_spool_subdir(self, name: str) -> Path:
         """Return an instance subfolder, creating only levels below the shared root.
 
-        The shared root must already exist (a mounted NAS share); recreating it
-        locally would queue requests where the NAS helper can never see them.
+        The shared root must already exist and carry the helper heartbeat; an
+        unmounted share can leave its mountpoint directory behind, and writing
+        requests there would queue them where the NAS helper never sees them.
         """
         root = Path(self._spool_root)
-        if not root.is_dir():
-            raise FileNotFoundError(f"spool folder is not available: {self._spool_root}")
-        self._instance_root.mkdir(exist_ok=True)
+        _require_spool_sentinel(root)
+        _make_shared_dir(self._instance_root)
         subdir = self._instance_root / name
-        subdir.mkdir(exist_ok=True)
+        _make_shared_dir(subdir)
         return subdir
 
     def _write_request(self, request_id: str, payload: dict) -> None:

@@ -1772,7 +1772,10 @@ def _register_services(hass: HomeAssistant):
             except Exception as e:
                 _LOGGER.error("Failed to mark move %s failed: %s", request.request_id, e)
             # The file never moved: put it back in the index (snapshot + scan)
-            await reinstate_indexed_file(cache_manager, scanner, file_path, snapshot_json)
+            await reinstate_indexed_file(
+                cache_manager, scanner, file_path, snapshot_json,
+                media_root=instance["config"].get(CONF_BASE_FOLDER),
+            )
             return {"status": "error", "error": result.error}
 
         result = await mover.move(MoveRequest(op=op, source_path=file_path))
@@ -2051,7 +2054,8 @@ def _register_services(hass: HomeAssistant):
 
             await cache_manager.mark_move_restored(move_id)
             await reinstate_indexed_file(
-                cache_manager, scanner, original_path, move.get("snapshot_json")
+                cache_manager, scanner, original_path, move.get("snapshot_json"),
+                media_root=instance["config"].get(CONF_BASE_FOLDER),
             )
             _LOGGER.info("Restored file: %s -> %s", current_path, original_path)
             return {**base_result, "status": "restored"}
@@ -2323,7 +2327,9 @@ def _register_services(hass: HomeAssistant):
             )
             total_duplicate_size_gb = round(total_duplicate_bytes / (1024 ** 3), 2)
             deleted = 0
+            queued_deletes = 0
             delete_errors = 0
+            queued_request_ids: list[str] = []
 
             if not dry_run and auto_delete and sets:
                 for grp in sets:
@@ -2358,10 +2364,19 @@ def _register_services(hass: HomeAssistant):
                             # mover, so duplicates queue for the NAS helper when
                             # the media share is read-only (spool mode).
                             outcome = await _move_to_quarantine(instance, MoveOp.JUNK, dup_path)
-                            if outcome["status"] in ("success", "queued"):
+                            if outcome["status"] == "success":
                                 deleted += 1
                                 _LOGGER.debug(
                                     "Moved duplicate to junk: %s -> %s",
+                                    dup_path, outcome.get("dest_path"),
+                                )
+                            elif outcome["status"] == "queued":
+                                # Not moved yet: the NAS helper has not run.
+                                queued_deletes += 1
+                                if outcome.get("request_id"):
+                                    queued_request_ids.append(outcome["request_id"])
+                                _LOGGER.debug(
+                                    "Queued duplicate for junk: %s -> %s",
                                     dup_path, outcome.get("dest_path"),
                                 )
                             else:
@@ -2381,6 +2396,8 @@ def _register_services(hass: HomeAssistant):
                 "total_duplicates": total_duplicates,
                 "total_duplicate_size_gb": total_duplicate_size_gb,
                 "deleted": deleted,
+                "queued": queued_deletes,
+                "queued_request_ids": queued_request_ids,
                 "delete_errors": delete_errors,
                 "folder_pairs": folder_pairs,
                 "groups": sets,

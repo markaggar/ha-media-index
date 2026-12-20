@@ -57,6 +57,7 @@ def env(tmp_path):
     base.mkdir()
     spool = tmp_path / "spool"
     spool.mkdir()
+    _write_heartbeat(spool)
     return base, spool
 
 
@@ -73,6 +74,13 @@ def _write(path, content="data"):
 
 
 INSTANCE = "media_test"
+
+
+def _write_heartbeat(spool):
+    """Create the helper heartbeat that marks a mounted, helper-managed spool root."""
+    state = spool / "_state"
+    state.mkdir(parents=True, exist_ok=True)
+    (state / "heartbeat.json").write_text("{}", encoding="utf-8")
 
 
 def _inbox_files(spool):
@@ -118,7 +126,6 @@ class TestRatingRequests:
     async def test_supports_op_reads_helper_heartbeat(self, env, mover):
         _, spool = env
         state = spool / "_state"
-        state.mkdir()
         assert await mover.supports_op(MoveOp.RATE) is False
         (state / "heartbeat.json").write_text(json.dumps({"helper_version": "1.0.0"}))
         assert await mover.supports_op(MoveOp.RATE) is False
@@ -342,6 +349,7 @@ class TestPrepareSpoolRoot:
     def test_creates_dirs_and_cleans_probe(self, tmp_path):
         spool = tmp_path / "spool"
         spool.mkdir()
+        _write_heartbeat(spool)
         prepare_spool_root(str(spool), INSTANCE)
         assert (spool / INSTANCE / "inbox").is_dir()
         assert (spool / INSTANCE / "cancelled").is_dir()
@@ -352,6 +360,28 @@ class TestPrepareSpoolRoot:
         with pytest.raises(FileNotFoundError):
             prepare_spool_root(str(spool), INSTANCE)
         assert not spool.exists()
+
+    def test_root_without_helper_heartbeat_is_rejected(self, tmp_path):
+        """An empty mountpoint (unmounted share) must not become a spool."""
+        spool = tmp_path / "spool"
+        spool.mkdir()
+        with pytest.raises(FileNotFoundError) as exc:
+            prepare_spool_root(str(spool), INSTANCE)
+        assert "heartbeat" in str(exc.value)
+        assert not (spool / INSTANCE).exists()
+
+    async def test_publish_refuses_root_without_helper_heartbeat(self, tmp_path):
+        base = tmp_path / "media"
+        base.mkdir()
+        spool = tmp_path / "spool"
+        spool.mkdir()
+        src = base / "img.jpg"
+        src.write_text("x")
+        mover = SpoolMover(_FakeHass(), str(base), str(spool), INSTANCE)
+        result = await mover.move(MoveRequest(op=MoveOp.JUNK, source_path=str(src)))
+        assert result.status == STATUS_FAILED
+        assert "heartbeat" in result.error
+        assert os.listdir(spool) == []
 
     def test_unwritable_root_raises(self, tmp_path):
         blocker = tmp_path / "not_a_dir"
@@ -382,6 +412,7 @@ class TestInstanceScoping:
         base.mkdir()
         spool = tmp_path / "spool"
         spool.mkdir()
+        _write_heartbeat(spool)
         src1 = base / "a.jpg"
         src2 = base / "b.jpg"
         src1.write_text("a")
@@ -404,6 +435,7 @@ class TestInstanceScoping:
         base.mkdir()
         spool = tmp_path / "spool"
         spool.mkdir()
+        _write_heartbeat(spool)
         src = base / "img.jpg"
         src.write_text("x")
         mover = SpoolMover(_FakeHass(), str(base) + "/", str(spool), INSTANCE)
@@ -425,7 +457,7 @@ class TestInstanceScoping:
         src = _write(base / "img.jpg")
         result = await mover.move(MoveRequest(op=MoveOp.JUNK, source_path=str(src)))
         assert result.status == STATUS_FAILED
-        assert "not available" in result.error
+        assert "spool folder" in result.error
         assert not missing.exists()
 
     async def test_cancel_fails_when_spool_root_missing(self, env):

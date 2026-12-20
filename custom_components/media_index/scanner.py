@@ -489,7 +489,7 @@ class MediaScanner:
                 return False
             
             # Skip files with a queued spool move (logically deleted/edited already)
-            if file_path in await self.cache.get_pending_move_paths():
+            if await self.cache.has_pending_move(file_path):
                 _LOGGER.debug("Skipping scan of file with pending move request: %s", file_path)
                 return False
 
@@ -558,7 +558,7 @@ class MediaScanner:
             # Add to database
             file_id = await self.cache.add_file(metadata)
             if file_id <= 0:
-                if file_path in await self.cache.get_pending_move_paths():
+                if await self.cache.has_pending_move(file_path):
                     _LOGGER.debug(
                         "Skipping scan of file with pending move request: %s", file_path
                     )

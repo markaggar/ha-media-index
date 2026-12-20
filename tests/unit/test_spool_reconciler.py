@@ -45,6 +45,9 @@ async def env(tmp_path):
     for d in ("inbox", "processing", "done", "failed", "cancelled"):
         (spool / d).mkdir(parents=True)
     (spool_root / "_state").mkdir(parents=True)
+    (spool_root / "_state" / "heartbeat.json").write_text(
+        json.dumps({"ops": ["junk", "edit", "restore"]})
+    )
     cache = CacheManager(str(tmp_path / "test.db"))
     assert await cache.async_setup()
     hass = _FakeHass()
@@ -78,6 +81,13 @@ def _file_data(path):
         "modified_time": "2024-01-01T00:00:00",
         "created_time": "2024-01-01T00:00:00",
     }
+
+
+def _touch_file(path, content="data"):
+    """Create a file on disk so reinstatement sees it present."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content)
+    return path
 
 
 def _write_result(spool, subdir, request_id, op, status, dest_path=None, error=None):
@@ -150,6 +160,7 @@ class TestResultHandling:
         )
         rid = "c" * 32
         original = str(base / "img.jpg")
+        _touch_file(base / "img.jpg")
         await cache.record_file_move(
             original, str(base / "_Junk" / "img.jpg"), "junk",
             request_id=rid, status="pending",
@@ -186,6 +197,7 @@ class TestResultHandling:
         )
         rid = "e" * 32
         original = str(base / "img.jpg")
+        _touch_file(base / "img.jpg")
         await cache.record_file_move(
             original, str(base / "_Junk" / "img.jpg"), "junk",
             request_id=rid, status="pending",
@@ -252,6 +264,7 @@ class TestTimeoutSweep:
         base, cache, scanner = env["base"], env["cache"], env["scanner"]
         rid = "1" * 32
         original = str(base / "img.jpg")
+        _touch_file(base / "img.jpg")
         await cache.record_file_move(
             original, str(base / "_Junk" / "img.jpg"), "junk",
             request_id=rid, status="pending",
@@ -273,6 +286,7 @@ class TestTimeoutSweep:
     async def test_fresh_pending_not_timed_out(self, env):
         base, cache = env["base"], env["cache"]
         rid = "2" * 32
+        _touch_file(base / "img.jpg")
         await cache.record_file_move(
             str(base / "img.jpg"), str(base / "_Junk" / "img.jpg"), "junk",
             request_id=rid, status="pending",
@@ -310,6 +324,7 @@ class TestTimeoutSweep:
         rid = "4" * 32
         original = str(base / "img.jpg")
         expected = str(base / "_Junk" / "img.jpg")
+        _touch_file(base / "img.jpg")
         await cache.record_file_move(
             original, expected, "junk", request_id=rid, status="pending"
         )
@@ -393,6 +408,7 @@ class TestRestoreOrdering:
         assert restore_row["source_move_id"] == row["id"]
 
         # Helper completes the inverse restore
+        _touch_file(base / "img.jpg")
         _write_result(spool, "done", restore_rid, "restore", "completed", dest_path="img.jpg")
         stats2 = await env["reconciler"].reconcile_once()
 
@@ -429,6 +445,7 @@ class TestRestoreOrdering:
         await cache.update_move_status("restore_pending", move_id=row["id"])
 
         # 3. Helper completes the restore
+        _touch_file(base / "img.jpg")
         _write_result(spool, "done", restore_rid, "restore", "completed", dest_path="img.jpg")
         stats = await env["reconciler"].reconcile_once()
 
@@ -473,6 +490,7 @@ class TestRestoreOrdering:
 class TestHeartbeat:
     async def test_missing_heartbeat_is_stale(self, env):
         reconciler = env["reconciler"]
+        (env["spool_root"] / "_state" / "heartbeat.json").unlink()
         await reconciler.reconcile_once()
         assert reconciler.helper_last_seen is None
         assert reconciler.helper_stale is True
@@ -508,6 +526,9 @@ class TestSharedSpoolRoot:
             for d in ("inbox", "done", "failed", "cancelled"):
                 (spool_root / inst / d).mkdir(parents=True)
         (spool_root / "_state").mkdir(parents=True)
+        (spool_root / "_state" / "heartbeat.json").write_text(
+            json.dumps({"ops": ["junk", "edit", "restore"]})
+        )
 
         hass = _FakeHass()
         cache_a = CacheManager(str(tmp_path / "a.db"))
@@ -516,6 +537,8 @@ class TestSharedSpoolRoot:
         try:
             original_a = str(base / "a.jpg")
             original_b = str(base / "b.jpg")
+            _touch_file(base / "a.jpg")
+            _touch_file(base / "b.jpg")
             mover_a = SpoolMover(hass, str(base), str(spool_root), "inst_a", cache_manager=cache_a, max_pending=100)
             mover_b = SpoolMover(hass, str(base), str(spool_root), "inst_b", cache_manager=cache_b, max_pending=100)
             scanner_a, scanner_b = _FakeScanner(), _FakeScanner()
@@ -600,6 +623,7 @@ class TestReplayAndRetry:
             cache, original, str(base / "_Junk" / "img.jpg"), "junk", "restore_pending"
         )
         restore_rid = "c3" * 16
+        _touch_file(base / "img.jpg")
         await cache.record_file_move(
             original, original, "restore", request_id=restore_rid,
             status="restore_pending", source_move_id=source_id,
@@ -709,6 +733,7 @@ class TestResolveRestore:
         )
         rid = "17" * 16
         original = str(base / "img.jpg")
+        _touch_file(base / "img.jpg")
         await cache.record_file_move(
             original, str(base / "_Junk" / "img.jpg"), "junk", request_id=rid, status="pending"
         )
@@ -816,11 +841,142 @@ class TestResolveRestore:
 
 
 
+class TestReinstateAndRepublish:
+    async def test_absent_file_is_not_reinstated(self, env):
+        base, spool, cache, scanner = env["base"], env["spool"], env["cache"], env["scanner"]
+        rid = "aa" * 16
+        original = str(base / "img.jpg")
+        await cache.add_file(_file_data(original))
+        await cache.update_favorite(original, True)
+        snapshot = await cache.get_file_snapshot(original)
+        await cache.record_file_move(
+            original, str(base / "_Junk" / "img.jpg"), "junk",
+            request_id=rid, status="pending", snapshot_json=json.dumps(snapshot),
+        )
+        await cache.delete_file(original)
+        _write_result(spool, "failed", rid, "junk", "failed", error="not_found")
+
+        await env["reconciler"].reconcile_once()
+
+        # No index row is created for a path that is not on disk
+        assert await cache.get_file_by_path(original) is None
+        assert scanner.scanned == []
+        assert (await _row(env, rid))["settled"] == 1
+
+    async def test_unavailable_media_root_keeps_result_for_retry(self, env, tmp_path):
+        base, spool, cache = env["base"], env["spool"], env["cache"]
+        rid = "ab" * 16
+        original = str(base / "img.jpg")
+        _touch_file(base / "img.jpg")
+        await cache.record_file_move(
+            original, str(base / "_Junk" / "img.jpg"), "junk", request_id=rid, status="pending"
+        )
+        _write_result(spool, "failed", rid, "junk", "failed", error="move_failed")
+
+        gone = tmp_path / "media_gone"
+        base.rename(gone)
+        try:
+            await env["reconciler"].reconcile_once()
+        finally:
+            gone.rename(base)
+        # Absence cannot be trusted while the root is unreachable
+        assert (spool / "failed" / f"{rid}.json").exists()
+        assert (await _row(env, rid))["settled"] == 0
+
+        await env["reconciler"].reconcile_once()
+        assert not (spool / "failed" / f"{rid}.json").exists()
+        assert (await _row(env, rid))["settled"] == 1
+
+    async def test_reinstatement_keeps_metadata_changed_since_cancel(self, env):
+        base, spool, cache = env["base"], env["spool"], env["cache"]
+        rid = "ac" * 16
+        original = str(base / "img.jpg")
+        _touch_file(base / "img.jpg")
+        await cache.add_file(_file_data(original))
+        snapshot = await cache.get_file_snapshot(original)
+        await cache.record_file_move(
+            original, str(base / "_Junk" / "img.jpg"), "junk",
+            request_id=rid, status="pending", snapshot_json=json.dumps(snapshot),
+        )
+        await cache.delete_file(original)
+        # Local cancel reinstated the file (status cancelled); user then favourites it
+        await cache.update_move_status("cancelled", request_id=rid)
+        await cache.add_file(_file_data(original))
+        await cache.update_favorite(original, True)
+        _write_result(spool, "done", rid, "junk", "cancelled")
+
+        await env["reconciler"].reconcile_once()
+
+        row = await cache.get_file_by_path(original)
+        assert row is not None and row["is_favorited"] == 1
+
+    async def test_unpublished_pending_request_is_republished(self, env):
+        base, spool, cache = env["base"], env["spool"], env["cache"]
+        rid = "ad" * 16
+        _touch_file(base / "img.jpg")
+        await cache.record_file_move(
+            str(base / "img.jpg"), str(base / "_Junk" / "img.jpg"), "junk",
+            request_id=rid, status="pending",
+        )
+
+        await env["reconciler"].reconcile_once()
+
+        inbox = _inbox_requests(spool)
+        assert inbox == [rid + ".json"]
+        payload = json.loads((spool / "inbox" / inbox[0]).read_text())
+        assert payload["op"] == "junk" and payload["request_id"] == rid
+
+        # The published request is a trace: a further pass publishes nothing new
+        await env["reconciler"].reconcile_once()
+        assert _inbox_requests(spool) == [rid + ".json"]
+
+    async def test_interrupted_inverse_restore_handoff_is_resumed(self, env):
+        base, spool, cache = env["base"], env["spool"], env["cache"]
+        rid = "ae" * 16
+        original = str(base / "img.jpg")
+        junk = base / "_Junk" / "img.jpg"
+        _touch_file(junk, "moved")
+        await cache.record_file_move(
+            original, str(junk), "junk", request_id=rid, status="pending"
+        )
+        await cache.update_move_status("cancelled", request_id=rid)
+        await cache.mark_move_restored((await _row(env, rid))["id"])
+        _write_result(spool, "done", rid, "junk", "completed", dest_path="_Junk/img.jpg")
+
+        real_move = env["mover"].move
+        calls = {"n": 0}
+
+        async def flaky_move(request):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise RuntimeError("crash before publish")
+            return await real_move(request)
+
+        env["mover"].move = flaky_move
+
+        await env["reconciler"].reconcile_once()
+        # Interrupted handoff: the completion result is kept, nothing published yet
+        assert (spool / "done" / f"{rid}.json").exists()
+        assert _inbox_requests(spool) == []
+
+        stats = await env["reconciler"].reconcile_once()
+
+        assert stats["inverse_restores"] == 1
+        inbox = _inbox_requests(spool)
+        assert len(inbox) == 1
+        payload = json.loads((spool / "inbox" / inbox[0]).read_text())
+        assert payload["op"] == "restore" and payload["path"] == "_Junk/img.jpg"
+        row = await _row(env, rid)
+        assert row["status"] == "restore_pending"
+        assert row["settled"] == 1
+
+
 class TestSnapshotReinstateAndRateResults:
     async def test_failed_move_reinstates_snapshot_metadata(self, env):
         base, spool, cache = env["base"], env["spool"], env["cache"]
         rid = "5b" * 16
         original = str(base / "img.jpg")
+        _touch_file(base / "img.jpg")
         await cache.add_file(_file_data(original))
         await cache.update_favorite(original, True)
         snapshot = await cache.get_file_snapshot(original)
@@ -842,6 +998,7 @@ class TestSnapshotReinstateAndRateResults:
         base, cache = env["base"], env["cache"]
         rid = "5c" * 16
         original = str(base / "img.jpg")
+        _touch_file(base / "img.jpg")
         await cache.add_file(_file_data(original))
         await cache.update_favorite(original, True)
         snapshot = await cache.get_file_snapshot(original)

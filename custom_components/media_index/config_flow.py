@@ -71,6 +71,7 @@ from .const import (
     CLEANUP_SCHEDULES,
 )
 from .file_mover import prepare_spool_root, spool_instance_dir_name
+from .cache_manager import CacheManager
 
 
 _LOGGER = logging.getLogger(__name__)
@@ -231,19 +232,44 @@ class MediaIndexOptionsFlow(config_entries.OptionsFlow):
     async def _count_outstanding_moves(self) -> int | None:
         """Count request rows still awaiting a helper outcome.
 
-        Returns None when the queue state cannot be determined (integration not
-        loaded or database error) so callers can refuse risky backend changes
-        instead of treating an unknown state as empty.
+        Uses the loaded instance's cache manager when available. When the
+        integration failed to load (e.g. the spool share is unavailable, which
+        is exactly when the user needs to fix these options) the per-entry
+        database is opened directly, so the check cannot deadlock the repair.
+        Returns None only when the database itself cannot be read.
         """
         instance = self.hass.data.get(DOMAIN, {}).get(self.config_entry.entry_id) or {}
         cache_manager = instance.get("cache_manager")
+        temporary = None
         if cache_manager is None:
-            return None
+            db_path = os.path.join(
+                self.hass.config.path(".storage"),
+                f"media_index_{self.config_entry.entry_id}.db",
+            )
+            if not os.path.exists(db_path):
+                return 0  # never set up: no request can be outstanding
+            temporary = CacheManager(db_path)
+            try:
+                await temporary.async_setup()
+            except Exception as err:  # noqa: BLE001 - reported on the form
+                _LOGGER.warning("Could not open move history database: %s", err)
+                try:
+                    await temporary.close()
+                except Exception:  # noqa: BLE001
+                    pass
+                return None
+            cache_manager = temporary
         try:
             return await cache_manager.count_outstanding_moves()
         except Exception as err:  # noqa: BLE001 - reported on the form
             _LOGGER.warning("Could not check outstanding moves: %s", err)
             return None
+        finally:
+            if temporary is not None:
+                try:
+                    await temporary.close()
+                except Exception:  # noqa: BLE001
+                    pass
 
     async def async_step_init(
         self, user_input: dict[str, Any] | None = None

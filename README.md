@@ -292,12 +292,13 @@ By default (`move_mode: direct`) Media Index moves files itself with `shutil.mov
 - **Spool folder** (`spool_folder`): filesystem path Home Assistant can write to, outside the media folder (e.g. `/share/MediaIndexSpooler`). One spool share per NAS can serve multiple Media Index instances: each instance automatically uses its own subfolder (e.g. `PhotoLibrary_01KRSCB3J8A7ZP5GNEPRF3JJJK`) for inbox, cancel markers and results.
 - **Spool poll interval** (`spool_poll_interval`, default 5 s), **Maximum queued move requests** (`spool_max_pending`, default 200), **Pending move timeout** (`spool_pending_timeout_hours`, default 24 h)
 
-The helper is a separate install on the NAS and needs a `media_roots` map from each instance's HA base folder (its `media_path` sensor attribute) to the same folder as the NAS sees it. See [`NAS_utils/MEDIA_INDEX_MOVE_AGENT.md`](NAS_utils/MEDIA_INDEX_MOVE_AGENT.md) for the full setup (permissions, config, Synology Task Scheduler).
+The helper is a separate install on the NAS and needs a `media_roots` map from each instance's HA base folder (its `media_path` sensor attribute) to the same folder as the NAS sees it. Start the helper at least once **before** configuring spool mode: the spool folder must already contain the helper's heartbeat (`_state/heartbeat.json`), which also proves the NAS share is mounted — an unmounted share's empty mountpoint is refused rather than silently queueing requests locally. See [`NAS_utils/MEDIA_INDEX_MOVE_AGENT.md`](NAS_utils/MEDIA_INDEX_MOVE_AGENT.md) for the full setup (permissions, config, Synology Task Scheduler).
 
 **Notes**
 - Direct mode is unchanged for existing users. If direct mode hits a read-only share, the service returns an error with a hint to configure spool mode — it does not silently fall back.
 - In spool mode, moves complete asynchronously (latency depends on how often the helper runs). Files with a pending move are excluded from scans and watcher events until the result is reconciled.
-- In spool mode `delete_media`/`mark_for_edit` return `status: "queued"`, restore services add `queued`/`cancelled` counts and per-item statuses, and `mark_favorite` keeps `status: "success"` with `exif_update` describing the queued file write — see [SERVICES.md](docs/SERVICES.md#spool-mode-read-only-media-shares).
+- In spool mode `delete_media`/`mark_for_edit` return `status: "queued"`, restore services add `queued`/`cancelled` counts and per-item statuses, `find_duplicate_files` reports queued duplicates in `queued` (not `deleted`), and `mark_favorite` keeps `status: "success"` with `exif_update` describing the queued file write — see [SERVICES.md](docs/SERVICES.md#spool-mode-read-only-media-shares).
+- Changing the move mode or spool folder is refused while moves/restores are still queued or in flight. Locally cancelled and timed-out requests do not block the change (wait for `spool_pending_timeout_hours` if the helper has been decommissioned).
 - The spool-mode sensor attributes (`spool_folder`, `spool_instance`, `pending_moves`, `failed_moves`, `helper_last_seen`, `helper_stale`) make helper health and queue state easy to monitor.
 
 ### Reconfiguration

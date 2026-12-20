@@ -35,7 +35,9 @@ When a Media Index instance is configured with `move_mode: spool`, file operatio
 - Direct mode responses are unchanged.
 - `mark_favorite` keeps `status: "success"` in spool mode because the database rating (what the card and index queries read) is applied immediately. The file write is queued for the NAS helper and reported separately: `exif_update: "queued"` (request sent, `request_id` included), `"unsupported"` (file type cannot carry a rating — JPEG only, as in direct mode), `"unavailable"` (the helper's heartbeat does not advertise `rate`, i.e. ExifTool is not installed on the NAS) or `"failed"` (`error` set). The helper sets the EXIF and XMP rating in place with ExifTool and Media Index rescans the file when it reconciles the result; no helper action is needed when `exif_update` is not `"queued"`.
 
-**Setup:** in **Settings → Devices & Services → Media Index → Configure**, set **File move mode** to `spool` and **Spool folder** to a writable path outside the media folder. Multiple instances can share one spool folder on the same NAS; each instance uses its own auto-created subfolder. Configure the helper's `media_roots` map for each instance's `base_folder` — see [`NAS_utils/MEDIA_INDEX_MOVE_AGENT.md`](../NAS_utils/MEDIA_INDEX_MOVE_AGENT.md).
+**Setup:** in **Settings → Devices & Services → Media Index → Configure**, set **File move mode** to `spool` and **Spool folder** to a writable path outside the media folder. Multiple instances can share one spool folder on the same NAS; each instance uses its own auto-created subfolder. The folder must already contain the helper's heartbeat (`_state/heartbeat.json`), which also proves the share is mounted — start the NAS helper at least once before configuring (or reloading) Media Index. Configure the helper's `media_roots` map for each instance's `base_folder` — see [`NAS_utils/MEDIA_INDEX_MOVE_AGENT.md`](../NAS_utils/MEDIA_INDEX_MOVE_AGENT.md).
+
+**Changing the move mode or spool folder** is refused while moves or restore requests are still active (queued or in flight). Locally cancelled requests and requests that timed out do not block the change; if the helper has been decommissioned, wait for the pending timeout (`spool_pending_timeout_hours`) so timed-out requests stop blocking, then change the setting.
 
 ## User Services
 
@@ -485,7 +487,9 @@ Burst indexing is run automatically at the start of every call so duplicate dete
 - `duplicate_sets`: Number of distinct duplicate groups found
 - `total_duplicates`: Total non-keeper files identified
 - `total_duplicate_size_gb`: Estimated reclaimable disk space in GB (sum of `file_size × duplicate_count` per group)
-- `deleted`: Files moved to `_Junk` (0 when `dry_run: true`)
+- `deleted`: Files moved to `_Junk` by this call (0 when `dry_run: true`, and 0 in spool mode where the NAS helper performs the moves later)
+- `queued`: Files whose move to `_Junk` was queued for the NAS helper (spool mode only; 0 in direct mode)
+- `queued_request_ids`: Request ids of the queued moves (spool mode only)
 - `delete_errors`: Files that could not be moved
 - `folder_pairs`: High-level summary per folder pair — each entry has `keeper_folder`, `duplicate_folder`, `duplicate_sets`, `total_duplicates`
 - `groups`: Full list of duplicate sets — each has `keeper` and `duplicates` entries with `path`, `folder`, `file_id`, `is_favorited`, `modified_time`

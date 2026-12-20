@@ -32,6 +32,8 @@ from .file_mover import (
     SPOOL_DONE_DIR,
     SPOOL_FAILED_DIR,
     SPOOL_HEARTBEAT_FILE,
+    SPOOL_INBOX_DIR,
+    SPOOL_PROCESSING_DIR,
     SPOOL_STATE_DIR,
     STATUS_DESTINATION_EXISTS,
     STATUS_NOT_FOUND,
@@ -48,22 +50,63 @@ _LOGGER = logging.getLogger(__name__)
 HELPER_STALE_SECONDS = 300
 
 
-async def reinstate_indexed_file(cache: Any, scanner: Any, file_path: str, snapshot_json: Any) -> None:
+async def _probe_path(file_path: str, media_root: str | None) -> str:
+    """Return 'present', 'absent', or 'unavailable' (media root not reachable)."""
+
+    def _probe() -> str:
+        if os.path.isfile(file_path):
+            return "present"
+        if media_root and not os.path.isdir(media_root):
+            return "unavailable"
+        return "absent"
+
+    return await asyncio.to_thread(_probe)
+
+
+async def reinstate_indexed_file(
+    cache: Any,
+    scanner: Any,
+    file_path: str,
+    snapshot_json: Any,
+    media_root: str | None = None,
+) -> bool:
     """Put a file that never left (or returned to) its original path back in the index.
 
-    The DB rows removed at enqueue time are restored from the snapshot first so
-    DB-only metadata (favorites, ratings, burst data) survives; the scan then
-    refreshes file-derived fields.
+    - Nothing is indexed for a path that is missing on disk; when the media root
+      itself is unreachable absence cannot be trusted, so RuntimeError is raised
+      and the caller keeps its result for retry.
+    - The DB snapshot removed at enqueue time (favorites, ratings, burst data) is
+      only restored when the file is not already indexed, so a repeated
+      reinstatement cannot revert edits made since. Snapshot parse errors fall
+      back to the scan; database errors propagate (retry) instead of being
+      swallowed into a scan that would recreate the row without that metadata.
+    - The scan is forced because a restored snapshot carries the old modification
+      time, which would otherwise make scan_file skip extraction.
     """
+    probe = await _probe_path(file_path, media_root)
+    if probe == "unavailable":
+        raise RuntimeError(
+            "media root %s is unavailable; cannot reinstate %s" % (media_root, file_path)
+        )
+    if probe == "absent":
+        _LOGGER.warning("Not reinstating %s: file is not present on disk", file_path)
+        return False
+    snapshot = None
     if snapshot_json:
         try:
             snapshot = (
                 json.loads(snapshot_json) if isinstance(snapshot_json, str) else snapshot_json
             )
-            await cache.restore_file_snapshot(snapshot)
-        except Exception as err:  # noqa: BLE001 - the scan below is the fallback
-            _LOGGER.warning("Could not restore DB snapshot for %s: %s", file_path, err)
-    await scanner.scan_file(file_path)
+        except (TypeError, ValueError) as err:
+            _LOGGER.warning("Malformed DB snapshot for %s (%s); relying on scan", file_path, err)
+    if snapshot is not None and await cache.get_file_by_path(file_path) is None:
+        await cache.restore_file_snapshot(snapshot)
+    indexed = await scanner.scan_file(file_path, force=True)
+    if not indexed and await cache.get_file_by_path(file_path) is None:
+        if await _probe_path(file_path, media_root) == "absent":
+            return False
+        raise RuntimeError("scan of %s did not index the file" % file_path)
+    return True
 
 
 class SpoolReconciler:
@@ -149,6 +192,9 @@ class SpoolReconciler:
             "inverse_restores": 0,
         }
 
+        async with self._lock:
+            await self._republish_unpublished()
+
         for subdir, default_status in (
             (SPOOL_DONE_DIR, MOVE_STATUS_COMPLETED),
             (SPOOL_FAILED_DIR, MOVE_STATUS_FAILED),
@@ -194,6 +240,82 @@ class SpoolReconciler:
             await self._sweep_timeouts(stats)
         await self._refresh_helper_state()
         return stats
+
+    # ─── unpublished request replay ──────────────────────────────────────────
+
+    def _request_trace_exists(self, request_id: str) -> bool:
+        """True when any spool file for this request exists in the instance tree."""
+        for subdir in (
+            SPOOL_INBOX_DIR, SPOOL_PROCESSING_DIR, SPOOL_DONE_DIR, SPOOL_FAILED_DIR,
+        ):
+            if (self._instance_root / subdir / f"{request_id}.json").exists():
+                return True
+        return False
+
+    async def _republish_unpublished(self) -> None:
+        """Re-publish requests whose publication was interrupted.
+
+        A crash between recording the pending row (and removing the file from
+        the index) and writing the request leaves a row with no spool file. When
+        no trace of the request exists in the instance spool it is published
+        again under the same request id (idempotent when it was in fact written).
+        """
+        try:
+            pending = await self._cache.get_pending_requests()
+        except Exception as err:  # noqa: BLE001 - keep the pass alive
+            _LOGGER.debug("Could not read pending requests for republication: %s", err)
+            return
+        for row in pending:
+            request_id = row["request_id"]
+            reason = row["move_reason"]
+            try:
+                if await self._hass.async_add_executor_job(
+                    self._request_trace_exists, request_id
+                ):
+                    continue
+                if reason == "restore":
+                    source_id = row.get("source_move_id")
+                    source = (
+                        await self._cache.get_move_by_id(source_id) if source_id else None
+                    )
+                    if source is None:
+                        continue
+                    request = MoveRequest(
+                        op=MoveOp.RESTORE,
+                        source_path=source["new_path"],
+                        destination_path=row["original_path"],
+                        request_id=request_id,
+                    )
+                elif reason in ("junk", "edit"):
+                    request = MoveRequest(
+                        op=MoveOp.JUNK if reason == "junk" else MoveOp.EDIT,
+                        source_path=row["original_path"],
+                        request_id=request_id,
+                    )
+                else:
+                    continue
+                result = await self._mover.move(request)
+            except Exception as err:  # noqa: BLE001 - retried on the next pass
+                _LOGGER.warning("Could not republish request %s: %s", request_id, err)
+                continue
+            if result.status == STATUS_QUEUED:
+                _LOGGER.info(
+                    "Republished %s request %s for %s",
+                    reason, request_id, row["original_path"],
+                )
+            else:
+                if reason == "restore":
+                    await self._release_source_move(row, MOVE_STATUS_COMPLETED)
+                await self._cache.update_move_status(
+                    MOVE_STATUS_FAILED,
+                    request_id=request_id,
+                    error=result.error or result.status,
+                    settled=True,
+                )
+                _LOGGER.warning(
+                    "Could not republish %s request %s for %s: %s",
+                    reason, request_id, row["original_path"], result.error or result.status,
+                )
 
     # ─── result handling ─────────────────────────────────────────────────────
 
@@ -263,8 +385,9 @@ class SpoolReconciler:
             return
 
         if row["status"] == MOVE_STATUS_RESTORE_PENDING:
-            # Completion was already recorded and a restore is in flight; this is a
-            # replay after an interrupted finalization.
+            # A completion whose inverse-restore handoff was interrupted: finish
+            # handing off (idempotent) before settling the original result.
+            await self._enqueue_inverse_restore(row, dest_abs, stats)
             await self._cache.mark_move_settled(move_id=row["id"])
             return
 
@@ -273,16 +396,9 @@ class SpoolReconciler:
         await self._cache.delete_file(row["original_path"])
         if was_cancelled:
             # A restore cancelled this request while the helper had already claimed
-            # it. The file moved anyway, so enqueue the inverse restore; the row is
-            # only settled once that request is published so a crash in between
-            # replays this handler.
-            if dest_abs:
-                await self._cache.update_move_status(
-                    MOVE_STATUS_COMPLETED,
-                    request_id=request_id,
-                    new_path=dest_abs,
-                    error=None,
-                )
+            # it. The file moved anyway, so hand off to an inverse restore. The row
+            # keeps its 'cancelled' status until the restore is recorded and
+            # published, so a replay still recognises the cancellation.
             await self._enqueue_inverse_restore(row, dest_abs, stats)
             await self._cache.mark_move_settled(move_id=row["id"])
         else:
@@ -319,13 +435,17 @@ class SpoolReconciler:
             _LOGGER.warning("Spool rating write failed for %s: %s", row["original_path"], err)
             return
 
-        # File never moved: bring it back into the index (snapshot first, then scan)
-        await reinstate_indexed_file(
-            self._cache, self._scanner, row["original_path"], row.get("snapshot_json")
-        )
+        # Mark the request failed first (releasing the pending-path reservation so
+        # the scan is not skipped) and settle only after reinstatement succeeds, so
+        # an interrupted recovery is retried.
         await self._cache.update_move_status(
-            MOVE_STATUS_FAILED, request_id=request_id, error=err, settled=True
+            MOVE_STATUS_FAILED, request_id=request_id, error=err, settled=False
         )
+        await reinstate_indexed_file(
+            self._cache, self._scanner, row["original_path"], row.get("snapshot_json"),
+            media_root=self._base_folder,
+        )
+        await self._cache.mark_move_settled(request_id=request_id)
         stats["failed"] += 1
         _LOGGER.warning("Spool move failed for %s: %s", row["original_path"], err)
 
@@ -343,17 +463,21 @@ class SpoolReconciler:
             stats["cancelled"] += 1
             _LOGGER.info("Spool rating write cancelled by helper: %s", row["original_path"])
             return
-        # Treat as restored so the row is no longer offered as a pending restore
+        # Treat as restored so the row is no longer offered as a pending restore,
+        # and mark the request cancelled first so the pending-path reservation is
+        # released before the reinstatement scan runs.
         await self._cache.mark_move_restored(row["id"])
-        await reinstate_indexed_file(
-            self._cache, self._scanner, row["original_path"], row.get("snapshot_json")
-        )
         await self._cache.update_move_status(
             MOVE_STATUS_CANCELLED,
             request_id=row["request_id"],
             error=error,
-            settled=True,
+            settled=False,
         )
+        await reinstate_indexed_file(
+            self._cache, self._scanner, row["original_path"], row.get("snapshot_json"),
+            media_root=self._base_folder,
+        )
+        await self._cache.mark_move_settled(request_id=row["request_id"])
         stats["cancelled"] += 1
         _LOGGER.info("Spool move cancelled by helper: %s", row["original_path"])
 
@@ -384,6 +508,7 @@ class SpoolReconciler:
             self._scanner,
             restore_row["original_path"],
             source.get("snapshot_json") if source else None,
+            media_root=self._base_folder,
         )
 
     async def _release_source_move(self, restore_row: dict, status: str) -> None:
@@ -413,10 +538,9 @@ class SpoolReconciler:
             destination_path=original_path,
             request_id=existing["request_id"] if not record_new else uuid.uuid4().hex,
         )
-        # The cancellation marked this row restored; reopen it (unrestored) so the
-        # quarantine entry stays available to the restore services and tracks the
-        # inverse restore that is about to be queued.
-        await self._cache.reopen_move_for_restore(row["id"])
+        # Record the restore request before reopening the source row: an
+        # interruption then always leaves a restore row to resume from, and a
+        # replay of this handler republishes the same request id.
         if record_new:
             await self._cache.record_file_move(
                 original_path=original_path,
@@ -426,6 +550,11 @@ class SpoolReconciler:
                 status=MOVE_STATUS_RESTORE_PENDING,
                 source_move_id=row["id"],
             )
+        # The cancellation marked this row restored; reopen it (unrestored) so the
+        # quarantine entry stays available to the restore services and tracks the
+        # inverse restore that is about to be queued. The helper's real destination
+        # is recorded as the row's new_path.
+        await self._cache.reopen_move_for_restore(row["id"], new_path=source_path)
         result = await self._mover.move(restore_request)
         if result.status == STATUS_QUEUED:
             stats["inverse_restores"] += 1
@@ -478,9 +607,16 @@ class SpoolReconciler:
                 await self._cache.update_move_status(MOVE_STATUS_CANCELLED, move_id=move_id)
                 # Treat as restored so the row is no longer offered as pending restore
                 await self._cache.mark_move_restored(move_id)
-                await reinstate_indexed_file(
-                    self._cache, self._scanner, row["original_path"], row.get("snapshot_json")
-                )
+                try:
+                    await reinstate_indexed_file(
+                        self._cache, self._scanner, row["original_path"],
+                        row.get("snapshot_json"), media_root=self._base_folder,
+                    )
+                except Exception as err:  # noqa: BLE001 - a scan/watcher will re-add it
+                    _LOGGER.error(
+                        "Could not reinstate %s after cancelling: %s",
+                        row["original_path"], err,
+                    )
                 _LOGGER.info(
                     "Cancelled pending move for %s (file remains at original location)",
                     row["original_path"],
@@ -496,22 +632,18 @@ class SpoolReconciler:
                 return {**base, "status": "failed"}
 
             previous_status = row["status"] or MOVE_STATUS_COMPLETED
-            if not await self._cache.claim_move_for_restore(move_id):
-                return {**base, "status": "queued"}
             restore_request = MoveRequest(
                 op=MoveOp.RESTORE,
                 source_path=row["new_path"],
                 destination_path=row["original_path"],
                 request_id=uuid.uuid4().hex,
             )
-            await self._cache.record_file_move(
-                original_path=row["original_path"],
-                new_path=row["original_path"],
-                reason="restore",
-                request_id=restore_request.request_id,
-                status=MOVE_STATUS_RESTORE_PENDING,
-                source_move_id=move_id,
-            )
+            # Claim and record in one transaction so a crash cannot leave the
+            # source row waiting on a restore request that was never recorded.
+            if not await self._cache.claim_move_and_record_restore(
+                move_id, row["original_path"], restore_request.request_id
+            ):
+                return {**base, "status": "queued"}
             result = await self._mover.move(restore_request)
             if result.status == STATUS_QUEUED:
                 return {**base, "status": "queued", "request_id": restore_request.request_id}
@@ -541,25 +673,35 @@ class SpoolReconciler:
         for row in stale:
             reason = row["move_reason"]
             if reason == "restore":
+                # Only the restore request timed out; the quarantined file is still
+                # there, so return its source row to an unrestored state first — an
+                # interruption before that leaves the request to be swept again
+                # instead of a source row stuck in restore_pending.
+                await self._release_source_move(row, MOVE_STATUS_COMPLETED)
                 await self._cache.update_move_status(
                     MOVE_STATUS_FAILED, move_id=row["id"], error="helper_timeout"
                 )
-                # Only the restore request timed out; the quarantined file is still
-                # there, so return its source row to an unrestored state.
-                await self._release_source_move(row, MOVE_STATUS_COMPLETED)
             elif reason == "rate":
                 # Rating writes never move files; nothing to reinstate
                 await self._cache.update_move_status(
                     MOVE_STATUS_FAILED, move_id=row["id"], error="helper_timeout"
                 )
             else:
-                # File never moved: bring it back into the index (snapshot + scan)
-                await reinstate_indexed_file(
-                    self._cache, self._scanner, row["original_path"], row.get("snapshot_json")
-                )
+                # Mark the timeout first so the pending-path reservation is
+                # released, then bring the file back into the index (snapshot + scan).
                 await self._cache.update_move_status(
                     MOVE_STATUS_FAILED, move_id=row["id"], error="helper_timeout"
                 )
+                try:
+                    await reinstate_indexed_file(
+                        self._cache, self._scanner, row["original_path"],
+                        row.get("snapshot_json"), media_root=self._base_folder,
+                    )
+                except Exception as err:  # noqa: BLE001 - next full scan re-adds the file
+                    _LOGGER.error(
+                        "Could not reinstate %s after timeout: %s",
+                        row["original_path"], err,
+                    )
             stats["timed_out"] += 1
             _LOGGER.warning(
                 "Spool request %s timed out (%s): %s",
