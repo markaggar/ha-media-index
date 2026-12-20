@@ -36,11 +36,19 @@ class _FakeHass:
 
 
 class _FakeCacheManager:
-    def __init__(self, pending=0):
+    def __init__(self, pending=0, own_request_id=None):
         self.pending = pending
+        # When set, the caller's own row is included in ``pending`` and only
+        # excluded when count_pending_moves(exclude_request_id=...) matches.
+        self.own_request_id = own_request_id
+        self.seen_excludes = []
 
-    async def count_pending_moves(self):
-        return self.pending
+    async def count_pending_moves(self, exclude_request_id=None):
+        self.seen_excludes.append(exclude_request_id)
+        pending = self.pending
+        if self.own_request_id and exclude_request_id == self.own_request_id:
+            pending -= 1
+        return pending
 
 
 @pytest.fixture
@@ -246,6 +254,37 @@ class TestQueueAndCancel:
         result = await mover.move(MoveRequest(op=MoveOp.JUNK, source_path=str(src)))
         assert result.status == STATUS_QUEUED
 
+    async def test_queue_cap_excludes_callers_own_request(self, env):
+        """The handler records the request row before calling move(); that row
+        must not count against the cap, so max_pending=1 allows the first request."""
+        base, spool = env
+        rid = "d" * 32
+        cache = _FakeCacheManager(pending=1, own_request_id=rid)
+        mover = SpoolMover(
+            _FakeHass(), str(base), str(spool), INSTANCE, cache_manager=cache, max_pending=1
+        )
+        src = _write(base / "img.jpg")
+        result = await mover.move(
+            MoveRequest(op=MoveOp.JUNK, source_path=str(src), request_id=rid)
+        )
+        assert result.status == STATUS_QUEUED
+        assert cache.seen_excludes == [rid]
+
+    async def test_queue_cap_rejects_second_request_with_max_one(self, env):
+        base, spool = env
+        other = "e" * 32
+        # Two pending rows: one is the caller's own, the other is someone else's
+        cache = _FakeCacheManager(pending=2, own_request_id=other)
+        mover = SpoolMover(
+            _FakeHass(), str(base), str(spool), INSTANCE, cache_manager=cache, max_pending=1
+        )
+        src = _write(base / "img.jpg")
+        result = await mover.move(
+            MoveRequest(op=MoveOp.JUNK, source_path=str(src), request_id=other)
+        )
+        assert result.status == STATUS_FAILED
+        assert "queue full" in result.error.lower()
+
     async def test_cancel_writes_marker(self, env, mover):
         base, spool = env
         ok = await mover.cancel("c" * 32)
@@ -256,10 +295,17 @@ class TestQueueAndCancel:
 class TestPrepareSpoolRoot:
     def test_creates_dirs_and_cleans_probe(self, tmp_path):
         spool = tmp_path / "spool"
+        spool.mkdir()
         prepare_spool_root(str(spool), INSTANCE)
         assert (spool / INSTANCE / "inbox").is_dir()
         assert (spool / INSTANCE / "cancelled").is_dir()
         assert os.listdir(spool / INSTANCE / "inbox") == []
+
+    def test_missing_root_is_not_created(self, tmp_path):
+        spool = tmp_path / "spool"
+        with pytest.raises(FileNotFoundError):
+            prepare_spool_root(str(spool), INSTANCE)
+        assert not spool.exists()
 
     def test_unwritable_root_raises(self, tmp_path):
         blocker = tmp_path / "not_a_dir"
@@ -275,6 +321,11 @@ class TestInstanceScoping:
         assert name_a.startswith("PhotoLibrary_") and name_b.startswith("PhotoLibrary_")
         assert name_a != name_b
         assert "/" not in name_a and " " not in name_a
+        # Full entry id: instances whose ids share a prefix must not collide
+        assert name_a == "PhotoLibrary_01KRSCB3J8A7ZP5GNEPRF3JJJK"
+        shared_a = _fm.spool_instance_dir_name("abcdef1200000000aaaa", "/media/x/Lib")
+        shared_b = _fm.spool_instance_dir_name("abcdef1200000000bbbb", "/media/x/Lib")
+        assert shared_a != shared_b
 
     def test_instance_dir_name_handles_edge_names(self):
         assert _fm.spool_instance_dir_name("abcdef123456", "/") .startswith("media_")

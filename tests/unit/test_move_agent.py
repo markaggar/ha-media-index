@@ -1,5 +1,6 @@
 """Unit tests for the NAS-side helper (NAS_utils/media_index_move_agent.py)."""
 
+import errno
 import importlib.util
 import json
 import os
@@ -390,3 +391,244 @@ class TestCancelRecoveryRetention:
         stats = env["agent"].run_once()
         assert stats["pruned"] == 1
         assert not done_file.exists()
+
+
+# ─── journal recovery / durable results ──────────────────────────────────────
+
+
+def _journal(env, request_id, state, op, path, dest, media_root=MEDIA_ROOT_KEY):
+    journal = {
+        "version": 1,
+        "request_id": request_id,
+        "state": state,
+        "op": op,
+        "media_root": media_root,
+        "path": path,
+        "dest": dest,
+        "updated_at": "2026-12-19T18:00:00Z",
+    }
+    directory = env["instance_dir"] / "processing"
+    directory.mkdir(parents=True, exist_ok=True)
+    path_obj = directory / f"{request_id}.journal"
+    path_obj.write_text(json.dumps(journal), encoding="utf-8")
+    return path_obj
+
+
+class TestJournalRecovery:
+    def test_interrupted_move_replays_outcome_from_journal(self, env):
+        """Crash after the move but before the result: journal state 'moved'
+        must publish the completion instead of re-probing and reporting not_found."""
+        media = env["media"]
+        rid = _rid("a")
+        dest = _write_media(media / "_Junk" / "img.jpg", "moved")
+        _enqueue(env, _request_payload(rid, "junk", "img.jpg"), subdir="processing")
+        _journal(env, rid, "moved", "junk", "img.jpg", "_Junk/img.jpg")
+
+        stats = env["agent"].run_once()
+
+        assert stats["completed"] == 1
+        result = _result(env, rid)
+        assert result["status"] == "completed"
+        assert result["dest_path"] == "_Junk/img.jpg"
+        assert dest.read_text() == "moved"
+        processing = env["instance_dir"] / "processing"
+        assert list(processing.glob("*.json")) == []
+        assert list(processing.glob("*.journal")) == []
+
+    def test_interrupted_move_without_dest_reexecutes(self, env):
+        media = env["media"]
+        rid = _rid("b")
+        src = _write_media(media / "img.jpg", "data")
+        _enqueue(env, _request_payload(rid, "junk", "img.jpg"), subdir="processing")
+        _journal(env, rid, "executing", "junk", "img.jpg", "_Junk/img.jpg")
+
+        stats = env["agent"].run_once()
+
+        assert stats["completed"] == 1
+        assert not src.exists()
+        assert (media / "_Junk" / "img.jpg").read_text() == "data"
+        assert _result(env, rid)["dest_path"] == "_Junk/img.jpg"
+
+    def test_interrupted_move_finishes_when_dest_already_present(self, env):
+        """Crash after a cross-volume copy was published but before the source
+        unlink: the destination proves the move happened."""
+        media = env["media"]
+        rid = _rid("c")
+        src = _write_media(media / "img.jpg", "data")
+        dest = _write_media(media / "_Junk" / "img.jpg", "data")
+        _enqueue(env, _request_payload(rid, "junk", "img.jpg"), subdir="processing")
+        _journal(env, rid, "executing", "junk", "img.jpg", "_Junk/img.jpg")
+
+        stats = env["agent"].run_once()
+
+        assert stats["completed"] == 1
+        assert not src.exists()
+        assert dest.read_text() == "data"
+        assert _result(env, rid)["status"] == "completed"
+
+    def test_interrupted_move_missing_both_reports_not_found(self, env):
+        rid = _rid("d")
+        _enqueue(env, _request_payload(rid, "junk", "img.jpg"), subdir="processing")
+        _journal(env, rid, "executing", "junk", "img.jpg", "_Junk/img.jpg")
+
+        stats = env["agent"].run_once()
+
+        assert stats["failed"] == 1
+        assert _result(env, rid, "failed")["error"] == "not_found"
+        processing = env["instance_dir"] / "processing"
+        assert list(processing.glob("*.journal")) == []
+
+    def test_result_write_failure_keeps_request_for_retry(self, env, monkeypatch):
+        media = env["media"]
+        rid = _rid("e")
+        src = _write_media(media / "img.jpg", "data")
+        _enqueue(env, _request_payload(rid, "junk", "img.jpg"))
+        processing = env["instance_dir"] / "processing"
+
+        original_write_json = _agent_mod.SafeDir.write_json
+        state = {"failed_once": False}
+
+        def flaky_write_json(self_dir, name, payload):
+            if (
+                self_dir._path
+                and os.path.basename(self_dir._path) == "done"
+                and not state["failed_once"]
+            ):
+                state["failed_once"] = True
+                raise OSError(errno.EIO, "simulated result write failure")
+            return original_write_json(self_dir, name, payload)
+
+        monkeypatch.setattr(_agent_mod.SafeDir, "write_json", flaky_write_json)
+
+        stats = env["agent"].run_once()
+        assert stats["completed"] == 0
+        assert not (env["instance_dir"] / "done" / f"{rid}.json").exists()
+        # The move happened; request + journal are retained for the next pass
+        assert not src.exists()
+        assert (processing / f"{rid}.json").exists()
+        assert (processing / f"{rid}.journal").exists()
+
+        stats = env["agent"].run_once()
+        assert stats["completed"] == 1
+        assert _result(env, rid)["status"] == "completed"
+        assert _result(env, rid)["dest_path"] == "_Junk/img.jpg"
+        assert list(processing.glob("*.json")) == []
+        assert list(processing.glob("*.journal")) == []
+
+
+# ─── cross-volume moves ──────────────────────────────────────────────────────
+
+
+class TestCrossVolumeMove:
+    @staticmethod
+    def _force_exdev_for(monkeypatch, src):
+        real_replace = os.replace
+
+        def fake_replace(a, b, *args, **kwargs):
+            if str(a) == str(src):
+                raise OSError(errno.EXDEV, "Invalid cross-device link")
+            return real_replace(a, b, *args, **kwargs)
+
+        monkeypatch.setattr(os, "replace", fake_replace)
+
+    def test_edit_copy_failure_preserves_existing_destination(self, env, monkeypatch):
+        media = env["media"]
+        rid = _rid("a")
+        existing = _write_media(media / "_Edit" / "img.jpg", "old")
+        src = _write_media(media / "img.jpg", "new")
+        _enqueue(env, _request_payload(rid, "edit", "img.jpg"))
+        self._force_exdev_for(monkeypatch, src)
+
+        def failing_copy(in_fh, out_fh, length=0):
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        monkeypatch.setattr(_agent_mod.shutil, "copyfileobj", failing_copy)
+
+        env["agent"].run_once()
+
+        assert _result(env, rid, "failed")["error"] == "move_failed"
+        # Existing _Edit destination untouched; no stray temp files left behind
+        assert existing.read_text() == "old"
+        assert src.read_text() == "new"
+        assert sorted(p.name for p in (media / "_Edit").iterdir()) == ["img.jpg"]
+
+    def test_edit_cross_volume_replaces_destination(self, env, monkeypatch):
+        media = env["media"]
+        rid = _rid("b")
+        existing = _write_media(media / "_Edit" / "img.jpg", "old")
+        src = _write_media(media / "img.jpg", "new")
+        _enqueue(env, _request_payload(rid, "edit", "img.jpg"))
+        self._force_exdev_for(monkeypatch, src)
+
+        stats = env["agent"].run_once()
+
+        assert stats["completed"] == 1
+        assert existing.read_text() == "new"
+        assert not src.exists()
+        assert sorted(p.name for p in (media / "_Edit").iterdir()) == ["img.jpg"]
+
+    def test_junk_cross_volume_moves_file(self, env, monkeypatch):
+        media = env["media"]
+        rid = _rid("c")
+        src = _write_media(media / "img.jpg", "data")
+        _enqueue(env, _request_payload(rid, "junk", "img.jpg"))
+        self._force_exdev_for(monkeypatch, src)
+
+        stats = env["agent"].run_once()
+
+        assert stats["completed"] == 1
+        assert not src.exists()
+        assert (media / "_Junk" / "img.jpg").read_text() == "data"
+
+
+# ─── spool confinement (symlinks) ────────────────────────────────────────────
+
+
+class TestSpoolConfinement:
+    def test_symlinked_result_dir_is_rejected(self, env):
+        media = env["media"]
+        rid = _rid("a")
+        src = _write_media(media / "img.jpg")
+        outside = env["spool"].parent / "outside_done"
+        outside.mkdir()
+        _symlink_or_skip(outside, env["instance_dir"] / "done")
+        _enqueue(env, _request_payload(rid, "junk", "img.jpg"))
+
+        stats = env["agent"].run_once()
+
+        assert stats["completed"] == 0
+        assert list(outside.iterdir()) == []
+        assert src.exists()
+
+    def test_prune_ignores_symlinks_and_foreign_names(self, env):
+        media = env["media"]
+        done = env["instance_dir"] / "done"
+        done.mkdir(parents=True, exist_ok=True)
+        old = time.time() - 40 * 86400
+        valid = done / (_rid("a") + ".json")
+        valid.write_text("{}", encoding="utf-8")
+        foreign = done / "keep.txt"
+        foreign.write_text("x", encoding="utf-8")
+        os.utime(valid, (old, old))
+        os.utime(foreign, (old, old))
+        precious = _write_media(media / "precious.jpg")
+        link = done / (_rid("b") + ".json")
+        _symlink_or_skip(precious, link)
+
+        stats = env["agent"].run_once()
+
+        assert stats["pruned"] == 1
+        assert not valid.exists()
+        assert foreign.exists()
+        assert precious.exists()
+        assert link.is_symlink()
+
+    def test_orphan_journal_is_removed(self, env):
+        """A journal whose request is gone (outcome already published) is cleaned up."""
+        processing = env["instance_dir"] / "processing"
+        _journal(env, _rid("f"), "moved", "junk", "img.jpg", "_Junk/img.jpg")
+
+        stats = env["agent"].run_once()
+
+        assert stats["processed"] == 0
+        assert list(processing.glob("*.journal")) == []

@@ -22,6 +22,7 @@ from .cache_manager import (
     MOVE_STATUS_CANCELLED,
     MOVE_STATUS_COMPLETED,
     MOVE_STATUS_FAILED,
+    MOVE_STATUS_PENDING,
     MOVE_STATUS_RESTORE_PENDING,
     MOVE_STATUS_RESTORED,
 )
@@ -70,11 +71,16 @@ class SpoolReconciler:
         self._instance_root = Path(spool_root) / instance_name
         self._pending_timeout_hours = pending_timeout_hours
         self._task: asyncio.Task | None = None
+        # Serialises result reconciliation, timeout sweeping and cancellation so a
+        # cancellation can never observe (or race with) a half-applied result.
+        self._lock = asyncio.Lock()
         # Result files that could not be deleted (read-only done/failed) are skipped
         # on later polls once they have been processed.
         self._ignored_result_files: set[str] = set()
         # Malformed/partially-visible results are retried on later polls; warn once
         self._warned_malformed_files: set[str] = set()
+        # Results whose reconciliation raised are kept for retry; warn once per file
+        self._warned_failed_files: set[str] = set()
         self.helper_last_seen: float | None = None
         self.helper_stale: bool = True
 
@@ -140,22 +146,30 @@ class SpoolReconciler:
                         self._warned_malformed_files.add(key)
                         _LOGGER.warning("Skipping unreadable spool result %s (will retry)", key)
                     continue
-                try:
-                    await self._handle_result(result, default_status, stats)
-                except Exception as err:  # noqa: BLE001
-                    _LOGGER.error(
-                        "Failed processing spool result %s/%s: %s",
-                        subdir, filename, err, exc_info=True,
+                async with self._lock:
+                    try:
+                        await self._handle_result(result, default_status, stats)
+                    except Exception as err:  # noqa: BLE001 - keep the result for retry
+                        key = f"{subdir}/{filename}"
+                        if key not in self._warned_failed_files:
+                            self._warned_failed_files.add(key)
+                            _LOGGER.error(
+                                "Failed processing spool result %s (will retry): %s",
+                                key, err, exc_info=True,
+                            )
+                        else:
+                            _LOGGER.debug(
+                                "Retrying spool result %s still failing: %s", key, err
+                            )
+                        continue
+                    removed = await self._hass.async_add_executor_job(
+                        self._remove_result, subdir, filename
                     )
-                    self._ignored_result_files.add(filename)
-                    continue
-                removed = await self._hass.async_add_executor_job(
-                    self._remove_result, subdir, filename
-                )
-                if not removed:
-                    self._ignored_result_files.add(filename)
+                    if not removed:
+                        self._ignored_result_files.add(filename)
 
-        await self._sweep_timeouts(stats)
+        async with self._lock:
+            await self._sweep_timeouts(stats)
         await self._refresh_helper_state()
         return stats
 
@@ -171,6 +185,12 @@ class SpoolReconciler:
             _LOGGER.warning("Spool result for unknown request_id %s; ignoring", request_id)
             return
 
+        if self._already_reconciled(row):
+            _LOGGER.debug(
+                "Ignoring replayed result for %s: row already %s", request_id, row["status"]
+            )
+            return
+
         result_status = data.get("status") or default_status
         error = data.get("error")
         if result_status == MOVE_STATUS_COMPLETED:
@@ -179,6 +199,19 @@ class SpoolReconciler:
             await self._handle_cancelled(row, error, stats)
         else:
             await self._handle_failed(row, error, stats)
+
+    @staticmethod
+    def _already_reconciled(row: dict) -> bool:
+        """True when this result was already applied (idempotent replay guard).
+
+        Genuine late completions arrive on rows in 'pending' (never applied) or
+        'failed' (timed out) state; rows that are completed/restored/restoring
+        have already consumed their result.
+        """
+        status = row.get("status")
+        if row.get("move_reason") == "restore":
+            return status == MOVE_STATUS_COMPLETED
+        return status in (MOVE_STATUS_COMPLETED, MOVE_STATUS_RESTORED, MOVE_STATUS_RESTORE_PENDING)
 
     async def _handle_completed(self, row: dict, data: dict, stats: dict) -> None:
         request_id = row["request_id"]
@@ -191,7 +224,7 @@ class SpoolReconciler:
                 new_path=dest_abs or row["original_path"],
                 error=None,
             )
-            await self._resolve_source_move(row["original_path"])
+            await self._resolve_source_move(row)
             await self._scanner.scan_file(row["original_path"])
             stats["completed"] += 1
             _LOGGER.info("Spool restore completed: %s", row["original_path"])
@@ -223,11 +256,7 @@ class SpoolReconciler:
             await self._cache.update_move_status(
                 MOVE_STATUS_FAILED, request_id=request_id, error=err
             )
-            source = await self._cache.find_active_move_for_original(row["original_path"])
-            if source is not None and source["status"] == MOVE_STATUS_RESTORE_PENDING:
-                await self._cache.update_move_status(
-                    MOVE_STATUS_COMPLETED, move_id=source["id"]
-                )
+            await self._release_source_move(row, MOVE_STATUS_COMPLETED)
             stats["failed"] += 1
             _LOGGER.warning("Spool restore failed for %s: %s", row["original_path"], err)
             return
@@ -253,13 +282,31 @@ class SpoolReconciler:
         stats["cancelled"] += 1
         _LOGGER.info("Spool move cancelled by helper: %s", row["original_path"])
 
-    async def _resolve_source_move(self, original_path: str) -> None:
+    async def _get_source_row(self, restore_row: dict) -> dict | None:
+        """Resolve the junk/edit row a restore request belongs to.
+
+        The restore request stores the exact source row id; older requests
+        without one fall back to the latest un-restored row for the path.
+        """
+        source_id = restore_row.get("source_move_id")
+        if source_id:
+            return await self._cache.get_move_by_id(source_id)
+        return await self._cache.find_active_move_for_original(restore_row["original_path"])
+
+    async def _resolve_source_move(self, restore_row: dict) -> None:
         """Mark the source junk/edit move restored after a restore completes."""
-        source = await self._cache.find_active_move_for_original(original_path)
+        source = await self._get_source_row(restore_row)
         if source is None:
             return
         await self._cache.update_move_status(MOVE_STATUS_RESTORED, move_id=source["id"])
         await self._cache.mark_move_restored(source["id"])
+
+    async def _release_source_move(self, restore_row: dict, status: str) -> None:
+        """Return a source row waiting on a failed restore to an unrestored state."""
+        source = await self._get_source_row(restore_row)
+        if source is None or source["status"] != MOVE_STATUS_RESTORE_PENDING:
+            return
+        await self._cache.update_move_status(status, move_id=source["id"])
 
     async def _enqueue_inverse_restore(
         self, row: dict, current_path: str | None, stats: dict
@@ -272,12 +319,17 @@ class SpoolReconciler:
             destination_path=original_path,
             request_id=uuid.uuid4().hex,
         )
+        # The cancellation marked this row restored; reopen it (unrestored) so the
+        # quarantine entry stays available to the restore services and tracks the
+        # inverse restore that is about to be queued.
+        await self._cache.reopen_move_for_restore(row["id"])
         await self._cache.record_file_move(
             original_path=original_path,
             new_path=original_path,
             reason="restore",
             request_id=restore_request.request_id,
             status=MOVE_STATUS_RESTORE_PENDING,
+            source_move_id=row["id"],
         )
         result = await self._mover.move(restore_request)
         if result.status == STATUS_QUEUED:
@@ -292,10 +344,43 @@ class SpoolReconciler:
                 request_id=restore_request.request_id,
                 error=result.error or result.status,
             )
+            # The file is still quarantined: leave the source row completed and
+            # unrestored so the user can retry the restore.
+            await self._cache.update_move_status(MOVE_STATUS_COMPLETED, move_id=row["id"])
             _LOGGER.warning(
                 "Inverse restore could not be queued for %s: %s",
                 original_path, result.error or result.status,
             )
+
+    # ─── cancellation (called by the restore service handlers) ───────────────
+
+    async def async_cancel_pending_move(self, move_id: int, request_id: str) -> str:
+        """Cancel a queued move if it is still pending.
+
+        Runs under the reconciliation lock and re-reads the row, so a result the
+        helper already produced is never missed while the marker is written.
+
+        Returns:
+            "cancelled"       marker written and row marked cancelled/restored
+            "already_handled" the row is no longer pending (result applied, restore
+                              queued, or helper already reported an outcome)
+            "failed"          the cancel marker could not be written; row untouched
+        """
+        async with self._lock:
+            row = await self._cache.get_move_by_id(move_id)
+            if row is None or row["status"] != MOVE_STATUS_PENDING:
+                return "already_handled"
+            if not await self._mover.cancel(request_id):
+                return "failed"
+            await self._cache.update_move_status(MOVE_STATUS_CANCELLED, move_id=move_id)
+            # Treat as restored so the row is no longer offered as a pending restore
+            await self._cache.mark_move_restored(move_id)
+            await self._scanner.scan_file(row["original_path"])
+            _LOGGER.info(
+                "Cancelled pending move for %s (file remains at original location)",
+                row["original_path"],
+            )
+            return "cancelled"
 
     # ─── timeout sweep ───────────────────────────────────────────────────────
 
@@ -307,11 +392,9 @@ class SpoolReconciler:
                 await self._cache.update_move_status(
                     MOVE_STATUS_FAILED, move_id=row["id"], error="helper_timeout"
                 )
-                source = await self._cache.find_active_move_for_original(row["original_path"])
-                if source is not None and source["status"] == MOVE_STATUS_RESTORE_PENDING:
-                    await self._cache.update_move_status(
-                        MOVE_STATUS_COMPLETED, move_id=source["id"]
-                    )
+                # Only the restore request timed out; the quarantined file is still
+                # there, so return its source row to an unrestored state.
+                await self._release_source_move(row, MOVE_STATUS_COMPLETED)
             else:
                 await self._cache.update_move_status(
                     MOVE_STATUS_FAILED, move_id=row["id"], error="helper_timeout"

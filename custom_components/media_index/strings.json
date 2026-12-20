@@ -76,7 +76,8 @@
     },
     "error": {
       "spool_folder_required": "A spool folder is required when move mode is 'spool'.",
-      "spool_folder_not_writable": "The spool folder is not writable by Home Assistant, or it is inside the media folder. Choose a separate writable folder."
+      "spool_folder_not_writable": "The spool folder is not writable by Home Assistant, or it is inside the media folder. Choose a separate writable folder.",
+      "move_settings_busy": "Move requests are still pending. Wait for the NAS helper to process them (or cancel them by restoring the files) before changing the move mode or spool folder."
     }
   }
 }

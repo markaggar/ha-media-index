@@ -228,6 +228,18 @@ class MediaIndexConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 class MediaIndexOptionsFlow(config_entries.OptionsFlow):
     """Handle options flow for Media Index."""
 
+    async def _count_outstanding_moves(self) -> int:
+        """Count move requests (and restore sources) still awaiting a helper result."""
+        instance = self.hass.data.get(DOMAIN, {}).get(self.config_entry.entry_id) or {}
+        cache_manager = instance.get("cache_manager")
+        if cache_manager is None:
+            return 0
+        try:
+            return await cache_manager.count_outstanding_moves()
+        except Exception as err:  # noqa: BLE001 - do not block the options UI
+            _LOGGER.warning("Could not check outstanding moves: %s", err)
+            return 0
+
     async def async_step_init(
         self, user_input: dict[str, Any] | None = None
     ) -> FlowResult:
@@ -247,7 +259,27 @@ class MediaIndexOptionsFlow(config_entries.OptionsFlow):
             move_mode = user_input.get(CONF_MOVE_MODE, DEFAULT_MOVE_MODE)
             spool_folder = (user_input.get(CONF_SPOOL_FOLDER) or "").strip()
             user_input[CONF_SPOOL_FOLDER] = spool_folder
-            if move_mode == MOVE_MODE_SPOOL:
+
+            saved_move_mode = self.config_entry.options.get(
+                CONF_MOVE_MODE, self.config_entry.data.get(CONF_MOVE_MODE, DEFAULT_MOVE_MODE)
+            )
+            saved_spool_folder = self.config_entry.options.get(
+                CONF_SPOOL_FOLDER, self.config_entry.data.get(CONF_SPOOL_FOLDER, "")
+            )
+            backend_changed = move_mode != saved_move_mode or (
+                move_mode == MOVE_MODE_SPOOL and spool_folder != saved_spool_folder
+            )
+            if backend_changed:
+                # Switching backends or relocating the spool while requests are in
+                # flight would strand them (no reconciler / results left behind).
+                outstanding = await self._count_outstanding_moves()
+                if outstanding:
+                    field = (
+                        CONF_SPOOL_FOLDER if move_mode == saved_move_mode else CONF_MOVE_MODE
+                    )
+                    errors[field] = "move_settings_busy"
+
+            if move_mode == MOVE_MODE_SPOOL and CONF_SPOOL_FOLDER not in errors:
                 if not spool_folder:
                     errors[CONF_SPOOL_FOLDER] = "spool_folder_required"
                 else:
@@ -388,8 +420,55 @@ class MediaIndexOptionsFlow(config_entries.OptionsFlow):
                 CONF_SPOOL_PENDING_TIMEOUT_HOURS, DEFAULT_SPOOL_PENDING_TIMEOUT_HOURS
             ),
         )
-        # Preserve submitted spool settings when re-showing the form after a validation error
+        # Preserve every submitted field when re-showing the form after a validation
+        # error, so edits to other options are not lost while correcting a field.
         if user_input is not None:
+            current_media_source_uri = user_input.get(
+                CONF_MEDIA_SOURCE_URI, current_media_source_uri
+            )
+            submitted_watched = user_input.get(CONF_WATCHED_FOLDERS, current_watched)
+            if isinstance(submitted_watched, list):
+                current_watched_str = ", ".join(submitted_watched)
+            else:
+                current_watched_str = submitted_watched
+            current_schedule = user_input.get(CONF_SCAN_SCHEDULE, current_schedule)
+            current_exif = user_input.get(CONF_EXTRACT_EXIF, current_exif)
+            current_geocode = user_input.get(CONF_GEOCODE_ENABLED, current_geocode)
+            current_precision = user_input.get(CONF_GEOCODE_PRECISION, current_precision)
+            current_native_language = user_input.get(
+                CONF_GEOCODE_NATIVE_LANGUAGE, current_native_language
+            )
+            current_max_startup = user_input.get(CONF_MAX_STARTUP_TIME, current_max_startup)
+            current_concurrent = user_input.get(CONF_CONCURRENT_SCANS, current_concurrent)
+            current_batch = user_input.get(CONF_BATCH_SIZE, current_batch)
+            current_cache_age = user_input.get(CONF_CACHE_MAX_AGE, current_cache_age)
+            current_auto_install = user_input.get(
+                CONF_AUTO_INSTALL_LIBMEDIAINFO, current_auto_install
+            )
+            current_scan_without_libmediainfo = user_input.get(
+                CONF_SCAN_WITHOUT_LIBMEDIAINFO, current_scan_without_libmediainfo
+            )
+            current_scan_on_startup = user_input.get(CONF_SCAN_ON_STARTUP, current_scan_on_startup)
+            current_auto_burst_index = user_input.get(
+                CONF_AUTO_BURST_INDEX, current_auto_burst_index
+            )
+            current_burst_time_window = user_input.get(
+                CONF_BURST_TIME_WINDOW_SECONDS, current_burst_time_window
+            )
+            current_burst_location_tolerance = user_input.get(
+                CONF_BURST_LOCATION_TOLERANCE_METERS, current_burst_location_tolerance
+            )
+            current_burst_interval_hours = user_input.get(
+                CONF_BURST_AUTO_INDEX_INTERVAL_HOURS, current_burst_interval_hours
+            )
+            current_burst_index_after_scan = user_input.get(
+                CONF_BURST_INDEX_AFTER_SCAN, current_burst_index_after_scan
+            )
+            current_auto_cleanup = user_input.get(CONF_AUTO_CLEANUP, current_auto_cleanup)
+            current_cleanup_schedule = user_input.get(
+                CONF_CLEANUP_SCHEDULE, current_cleanup_schedule
+            )
+            current_cleanup_time = user_input.get(CONF_CLEANUP_TIME, current_cleanup_time)
             current_move_mode = user_input.get(CONF_MOVE_MODE, current_move_mode)
             current_spool_folder = user_input.get(CONF_SPOOL_FOLDER, current_spool_folder)
             current_spool_poll_interval = user_input.get(

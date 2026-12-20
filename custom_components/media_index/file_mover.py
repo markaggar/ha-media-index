@@ -6,6 +6,7 @@ to a NAS-side helper) share one code path.
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
@@ -247,21 +248,29 @@ class DirectMover(FileMover):
 def spool_instance_dir_name(entry_id: str, base_folder: str) -> str:
     """Return the stable per-instance subfolder name under a shared spool root.
 
-    Derived from the media folder name plus a short prefix of the config entry
-    id so several Media Index instances (even across different installs) can
-    share one NAS spool share without colliding.
+    Derived from the media folder name plus the full config entry id so several
+    Media Index instances (even across different installs) can share one NAS
+    spool share without colliding.
     """
     name = os.path.basename(base_folder.rstrip("/")) or "media"
     slug = "".join(ch if (ch.isalnum() or ch in "-_") else "_" for ch in name)
     slug = slug.strip("_")[:40] or "media"
-    return f"{slug}_{entry_id[:8]}"
+    return f"{slug}_{entry_id}"
 
 
 def prepare_spool_root(spool_root: str, instance_name: str) -> None:
-    """Create the instance spool directories HA writes to and verify they are writable."""
-    root = Path(spool_root) / instance_name
-    inbox = root / SPOOL_INBOX_DIR
-    cancelled = root / SPOOL_CANCELLED_DIR
+    """Create the instance spool directories HA writes to and verify they are writable.
+
+    The shared spool root (normally a mounted NAS share) must already exist: if
+    it is missing (share not mounted yet), creating it locally would queue
+    requests somewhere the NAS helper never sees.
+    """
+    root = Path(spool_root)
+    if not root.is_dir():
+        raise FileNotFoundError(f"spool_folder does not exist: {spool_root}")
+    instance_root = root / instance_name
+    inbox = instance_root / SPOOL_INBOX_DIR
+    cancelled = instance_root / SPOOL_CANCELLED_DIR
     inbox.mkdir(parents=True, exist_ok=True)
     cancelled.mkdir(parents=True, exist_ok=True)
     probe = inbox / ".ha_write_test"
@@ -306,6 +315,8 @@ class SpoolMover(FileMover):
         self._instance_name = instance_name
         self._cache_manager = cache_manager
         self._max_pending = max_pending
+        # Serialises admission (pending count + request write) across concurrent calls
+        self._admission_lock = asyncio.Lock()
 
     def _to_relative(self, absolute_path: str) -> str:
         """Convert an HA absolute path under base_folder to a relative POSIX path."""
@@ -365,19 +376,6 @@ class SpoolMover(FileMover):
         if precondition is not None:
             return precondition
 
-        if self._max_pending is not None and self._cache_manager is not None:
-            pending = await self._cache_manager.count_pending_moves()
-            if pending >= self._max_pending:
-                return MoveResult(
-                    STATUS_FAILED,
-                    request.source_path,
-                    error=(
-                        f"Spool queue full ({pending} pending, max "
-                        f"{self._max_pending}) — is the NAS helper running?"
-                    ),
-                    request_id=request_id,
-                )
-
         expected_dest = await self.expected_destination(request)
         payload = {
             "version": SPOOL_REQUEST_VERSION,
@@ -391,18 +389,37 @@ class SpoolMover(FileMover):
             "source": "ha-media-index",
         }
 
-        try:
-            await self._hass.async_add_executor_job(
-                self._write_request, request_id, payload
-            )
-        except Exception as e:  # noqa: BLE001 - surfaced to caller
-            _LOGGER.error("Failed to write spool request %s: %s", request_id, e)
-            return MoveResult(
-                STATUS_FAILED,
-                request.source_path,
-                error=f"Failed to write spool request: {e}",
-                request_id=request_id,
-            )
+        # Admission is serialised so the cap is enforced atomically across
+        # concurrent service calls; the caller's own row (already recorded with
+        # this request id) does not count against the cap.
+        async with self._admission_lock:
+            if self._max_pending is not None and self._cache_manager is not None:
+                pending = await self._cache_manager.count_pending_moves(
+                    exclude_request_id=request_id
+                )
+                if pending >= self._max_pending:
+                    return MoveResult(
+                        STATUS_FAILED,
+                        request.source_path,
+                        error=(
+                            f"Spool queue full ({pending} pending, max "
+                            f"{self._max_pending}) — is the NAS helper running?"
+                        ),
+                        request_id=request_id,
+                    )
+
+            try:
+                await self._hass.async_add_executor_job(
+                    self._write_request, request_id, payload
+                )
+            except Exception as e:  # noqa: BLE001 - surfaced to caller
+                _LOGGER.error("Failed to write spool request %s: %s", request_id, e)
+                return MoveResult(
+                    STATUS_FAILED,
+                    request.source_path,
+                    error=f"Failed to write spool request: {e}",
+                    request_id=request_id,
+                )
 
         return MoveResult(
             STATUS_QUEUED,

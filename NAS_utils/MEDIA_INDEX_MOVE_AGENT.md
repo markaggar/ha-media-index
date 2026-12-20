@@ -31,10 +31,12 @@ cannot alter them (in this deployment: `/volume1/photo/scripts/`).
   _state/
     heartbeat.json               # written by the helper every pass (HA reports helper_stale)
     agent.lock                   # single-instance lock
-  <instance>/                    # auto-named by Media Index, e.g. PhotoLibrary_01KRSCB3
+  <instance>/                    # auto-named by Media Index: <folder>_<full entry id>,
+                                 # e.g. PhotoLibrary_01KRSCB3J8A7ZP5GNEPRF3JJJK
     inbox/<id>.json              # HA writes requests here
     cancelled/<id>.cancel        # HA cancel markers
     processing/                  # helper claims requests here
+    processing/<id>.journal      # destination/state journal written before the move
     done/<id>.json               # helper results (completed / cancelled)
     failed/<id>.json             # helper results (failed)
 ```
@@ -116,16 +118,27 @@ permission/config errors, then enable the task.
 
 ## How a move is performed
 
-1. Scans every `<spool_root>/<instance>/{processing,inbox}` for `*.json` (ignores `*.tmp` and dotfiles).
+1. Scans every `<spool_root>/<instance>/{processing,inbox}` for `<32-hex>.json` requests (ignores dotfiles, journals and foreign names).
 2. Validates the request: `version` must be `2`, `request_id` must be 32 hex chars and match the filename, `instance` must match the folder, `op` ∈ `junk|edit|restore`, `media_root` must be in `media_roots`, `path` (and `restore_target`) must be safe relative POSIX paths.
 3. Resolves the source inside the mapped NAS media root, rejects symlinks, non-regular files, paths escaping the root, disallowed extensions, and sources already inside `_Junk`/`_Edit` (for junk/edit).
 4. Honours `cancelled/<id>.cancel` (returns `status: "cancelled"` without touching the file).
-5. Moves with `os.replace` (atomic same-volume; copy + fsync + unlink fallback on cross-volume):
+5. Writes a journal (`processing/<id>.journal`, state `executing`, chosen destination) before moving, then moves with `os.replace` (atomic same-volume; cross-volume fallback copies to an exclusive temp file, fsync, `os.replace` onto the destination, then unlink — an existing `_Edit` destination is only ever replaced atomically, never deleted by a failed copy):
    - `junk`: to `<root>/_Junk/<name>` (collision → `_1`, `_2`, …; never overwrites)
    - `edit`: to `<root>/_Edit/<name>` (overwrites existing regular file; symlink/dir rejected)
    - `restore`: from `_Junk`/`_Edit` back to `restore_target` (parent dirs created; destination must not exist)
-6. Writes the result atomically into `<instance>/done/` (`completed`/`cancelled`) or `<instance>/failed/` with an error code (`not_found`, `dest_exists`, `path_outside_root`, `symlink_rejected`, `unsupported_media_root`, `unsupported_version`, `instance_mismatch`, `invalid_path`, `already_quarantined`, `unsupported_extension`, …), then removes the claimed request.
-7. Updates `_state/heartbeat.json`; requests left in `processing/` by an interrupted run are retried on the next pass.
+6. Marks the journal `moved`, writes the result atomically into `<instance>/done/` (`completed`/`cancelled`) or `<instance>/failed/` with an error code (`not_found`, `dest_exists`, `path_outside_root`, `symlink_rejected`, `unsupported_media_root`, `unsupported_version`, `instance_mismatch`, `invalid_path`, `already_quarantined`, `unsupported_extension`, `move_failed`, …), and only then removes the request and journal.
+7. If a run is interrupted after the move but before the result is published, the next pass replays the outcome from the journal (state `moved` → `completed`; state `executing` → probe source/destination and finish an interrupted move) instead of misreporting `not_found`. A request whose result could not be written is kept for retry.
+8. Updates `_state/heartbeat.json`; requests left in `processing/` by an interrupted run are recovered on the next pass.
+
+### Spool confinement
+
+Everything the helper reads, writes or deletes under `<spool_root>` is anchored to
+directory descriptors opened with `O_DIRECTORY | O_NOFOLLOW` (Linux). A symlinked
+`<instance>` (or a symlinked `inbox`/`processing`/`done`/`failed`/`cancelled`/`_state`)
+is skipped with an error instead of followed, result/heartbeat/cancel files are only
+accepted or created as regular files, each temporary file is created with
+`O_CREAT | O_EXCL | O_NOFOLLOW`, and retention pruning only removes files named
+`<32-hex>.json` or `<32-hex>.cancel`.
 
 ## Monitoring
 

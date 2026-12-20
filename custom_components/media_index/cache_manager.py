@@ -216,7 +216,8 @@ class CacheManager:
                 request_id TEXT,
                 status TEXT,
                 error TEXT,
-                updated_at INTEGER
+                updated_at INTEGER,
+                source_move_id INTEGER
             )
         """)
         
@@ -328,6 +329,7 @@ class CacheManager:
             "status": "TEXT",
             "error": "TEXT",
             "updated_at": "INTEGER",
+            "source_move_id": "INTEGER",
         }
         move_allowed_col_names = set(move_new_columns.keys())
         move_allowed_col_types = {"TEXT", "INTEGER"}
@@ -537,13 +539,20 @@ class CacheManager:
             last_scanned_value = existing_row[1]
         
         # Use INSERT ... ON CONFLICT DO UPDATE to preserve file_id and foreign key relationships
-        # This prevents orphaning exif_data when re-scanning existing files
-        await self._db.execute("""
+        # This prevents orphaning exif_data when re-scanning existing files.
+        # The WHERE NOT EXISTS guard is atomic with the insert: a queued move
+        # request (status 'pending') reserves the path, so a scan that checked for
+        # pending moves before the request was recorded cannot re-insert the row.
+        cursor = await self._db.execute("""
             INSERT INTO media_files 
             (path, filename, folder, file_type, file_size, modified_time, 
              created_time, duration, last_scanned, width, height, orientation,
              is_favorited, rating, rated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+            WHERE NOT EXISTS (
+                SELECT 1 FROM move_history
+                WHERE original_path = ? AND status = 'pending'
+            )
             ON CONFLICT(path) DO UPDATE SET
                 filename = excluded.filename,
                 folder = excluded.folder,
@@ -575,9 +584,16 @@ class CacheManager:
             file_data.get('is_favorited', 0),
             file_data.get('rating', 0),
             file_data.get('rated_at'),
+            file_data['path'],
         ))
         
         await self._db.commit()
+
+        if cursor.rowcount == 0:
+            _LOGGER.debug(
+                "Not indexing %s: a move request for it is pending", file_data['path']
+            )
+            return 0
         
         # Get the file ID
         async with self._db.execute(
@@ -2607,9 +2623,10 @@ class CacheManager:
         request_id: str = None,
         status: str = MOVE_STATUS_COMPLETED,
         error: str = None,
+        source_move_id: int = None,
     ) -> None:
         """Record a file move (or queued move request) to move_history table.
-        
+
         Args:
             original_path: Original file path
             new_path: New file path (for queued moves: expected destination)
@@ -2617,6 +2634,7 @@ class CacheManager:
             request_id: Spool request id (spool mode only; None in direct mode)
             status: Move status (see MOVE_STATUS_* constants)
             error: Error message when status is failed
+            source_move_id: For restore requests, the id of the junk/edit row being restored
         """
         import time
         
@@ -2624,9 +2642,9 @@ class CacheManager:
         await self._db.execute(
             """INSERT INTO move_history 
                (original_path, new_path, moved_at, move_reason, restored,
-                request_id, status, error, updated_at)
-               VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?)""",
-            (original_path, new_path, now, reason, request_id, status, error, now)
+                request_id, status, error, updated_at, source_move_id)
+               VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, ?)""",
+            (original_path, new_path, now, reason, request_id, status, error, now, source_move_id)
         )
         await self._db.commit()
         _LOGGER.debug(
@@ -2737,10 +2755,31 @@ class CacheManager:
             rows = await cursor.fetchall()
         return {row[0] for row in rows}
 
-    async def count_pending_moves(self) -> int:
-        """Return the number of queued moves without a result yet."""
+    async def count_pending_moves(self, exclude_request_id: str = None) -> int:
+        """Return the number of queued move requests without a result yet.
+
+        Counts junk/edit requests (status 'pending') and restore requests
+        (status 'restore_pending', move_reason 'restore'). Source rows waiting on
+        a restore are excluded so nothing is double-counted.
+        """
+        query = (
+            "SELECT COUNT(*) FROM move_history "
+            "WHERE (status = 'pending' "
+            "OR (status = 'restore_pending' AND move_reason = 'restore'))"
+        )
+        params: tuple = ()
+        if exclude_request_id is not None:
+            query += " AND COALESCE(request_id, '') != ?"
+            params = (exclude_request_id,)
+        async with self._db.execute(query, params) as cursor:
+            row = await cursor.fetchone()
+        return row[0] if row else 0
+
+    async def count_outstanding_moves(self) -> int:
+        """Return rows still awaiting a helper result (requests and restore sources)."""
         async with self._db.execute(
-            "SELECT COUNT(*) FROM move_history WHERE status = 'pending'"
+            "SELECT COUNT(*) FROM move_history "
+            "WHERE status IN ('pending', 'restore_pending')"
         ) as cursor:
             row = await cursor.fetchone()
         return row[0] if row else 0
@@ -2755,15 +2794,8 @@ class CacheManager:
             row = await cursor.fetchone()
         return row[0] if row else 0
 
-    async def get_move_by_request_id(self, request_id: str) -> dict | None:
-        """Return the move_history row for a spool request id, or None."""
-        async with self._db.execute(
-            """SELECT id, original_path, new_path, moved_at, move_reason, restored,
-                      request_id, status, error, updated_at
-               FROM move_history WHERE request_id = ?""",
-            (request_id,),
-        ) as cursor:
-            row = await cursor.fetchone()
+    @staticmethod
+    def _move_row_to_dict(row) -> dict | None:
         if row is None:
             return None
         return {
@@ -2777,7 +2809,46 @@ class CacheManager:
             "status": row[7],
             "error": row[8],
             "updated_at": row[9],
+            "source_move_id": row[10],
         }
+
+    async def get_move_by_request_id(self, request_id: str) -> dict | None:
+        """Return the move_history row for a spool request id, or None."""
+        async with self._db.execute(
+            """SELECT id, original_path, new_path, moved_at, move_reason, restored,
+                      request_id, status, error, updated_at, source_move_id
+               FROM move_history WHERE request_id = ?""",
+            (request_id,),
+        ) as cursor:
+            return self._move_row_to_dict(await cursor.fetchone())
+
+    async def get_move_by_id(self, move_id: int) -> dict | None:
+        """Return the move_history row with the given id, or None."""
+        async with self._db.execute(
+            """SELECT id, original_path, new_path, moved_at, move_reason, restored,
+                      request_id, status, error, updated_at, source_move_id
+               FROM move_history WHERE id = ?""",
+            (move_id,),
+        ) as cursor:
+            return self._move_row_to_dict(await cursor.fetchone())
+
+    async def reopen_move_for_restore(self, move_id: int) -> bool:
+        """Reopen a junk/edit row for a new restore request.
+
+        Clears the restored flag (the file is quarantined again after a late
+        completion) and marks the row as waiting on a restore request.
+        """
+        import time
+
+        cursor = await self._db.execute(
+            """UPDATE move_history
+               SET restored = 0, restored_at = NULL, status = 'restore_pending',
+                   updated_at = ?
+               WHERE id = ?""",
+            (int(time.time()), move_id),
+        )
+        await self._db.commit()
+        return cursor.rowcount > 0
 
     async def find_active_move_for_original(self, original_path: str) -> dict | None:
         """Return the latest un-restored junk/edit move row for an original path."""
@@ -2804,12 +2875,18 @@ class CacheManager:
         }
 
     async def get_stale_pending_moves(self, cutoff_ts: int) -> list:
-        """Return pending/restore_pending rows whose last update is older than cutoff."""
+        """Return stale rows that are still awaiting a helper result.
+
+        Only actual requests qualify: junk/edit rows with status 'pending' and
+        restore requests with status 'restore_pending'. Source rows waiting on a
+        restore request are driven by that request's outcome and never swept.
+        """
         async with self._db.execute(
             """SELECT id, original_path, new_path, move_reason, request_id, status,
                       moved_at, updated_at
                FROM move_history
-               WHERE status IN ('pending', 'restore_pending')
+               WHERE (status = 'pending'
+                      OR (status = 'restore_pending' AND move_reason = 'restore'))
                  AND COALESCE(updated_at, moved_at) < ?
                ORDER BY id""",
             (cutoff_ts,),

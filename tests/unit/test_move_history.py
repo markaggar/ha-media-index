@@ -47,7 +47,7 @@ async def _rows(cache, sql, params=()):
 class TestMigration:
     async def test_new_db_has_move_history_columns(self, cache):
         cols = {r[1] for r in await _rows(cache, "PRAGMA table_info(move_history)")}
-        assert {"request_id", "status", "error", "updated_at"} <= cols
+        assert {"request_id", "status", "error", "updated_at", "source_move_id"} <= cols
 
     async def test_legacy_db_migrates_and_marks_existing_rows_completed(self, tmp_path):
         db_path = tmp_path / "legacy.db"
@@ -74,7 +74,7 @@ class TestMigration:
         assert await mgr.async_setup()
         try:
             cols = {r[1] for r in await _rows(mgr, "PRAGMA table_info(move_history)")}
-            assert {"request_id", "status", "error", "updated_at"} <= cols
+            assert {"request_id", "status", "error", "updated_at", "source_move_id"} <= cols
             rows = await _rows(mgr, "SELECT status, request_id FROM move_history")
             assert rows == [("completed", None)]
             # migration is idempotent
@@ -189,3 +189,139 @@ class TestPendingRestores:
         move_id = (await _rows(cache, "SELECT id FROM move_history"))[0][0]
         await cache.mark_move_restored(move_id)
         assert await cache.get_pending_restores("_Junk") == []
+
+
+# ─── pending counts / sweep scope / restore source tracking ──────────────────
+
+
+class TestPendingCountsAndSweep:
+    async def test_count_pending_moves_includes_restore_requests(self, cache):
+        source_id = await _insert(cache, "/media/a.jpg", "/media/_Junk/a.jpg", "junk", "restore_pending")
+        await cache.record_file_move(
+            "/media/a.jpg", "/media/a.jpg", "restore",
+            request_id="1" * 32, status=MOVE_STATUS_RESTORE_PENDING,
+            source_move_id=source_id,
+        )
+        await cache.record_file_move(
+            "/media/b.jpg", "/media/_Junk/b.jpg", "junk",
+            request_id="2" * 32, status=MOVE_STATUS_PENDING,
+        )
+        # Source row (restore_pending, reason junk) is counted once via its restore
+        # request, not twice.
+        assert await cache.count_pending_moves() == 2
+
+    async def test_count_pending_moves_excludes_given_request(self, cache):
+        await cache.record_file_move(
+            "/media/a.jpg", "/media/_Junk/a.jpg", "junk",
+            request_id="1" * 32, status=MOVE_STATUS_PENDING,
+        )
+        await cache.record_file_move(
+            "/media/b.jpg", "/media/_Junk/b.jpg", "junk",
+            request_id="2" * 32, status=MOVE_STATUS_PENDING,
+        )
+        assert await cache.count_pending_moves(exclude_request_id="1" * 32) == 1
+        assert await cache.count_pending_moves(exclude_request_id="9" * 32) == 2
+
+    async def test_stale_sweep_excludes_restore_source_rows(self, cache):
+        old = 1000
+        source_id = await _insert(cache, "/media/a.jpg", "/media/_Junk/a.jpg", "junk", "restore_pending")
+        await cache._db.execute(
+            "UPDATE move_history SET moved_at = ?, updated_at = ? WHERE id = ?",
+            (old, old, source_id),
+        )
+        await cache.record_file_move(
+            "/media/a.jpg", "/media/a.jpg", "restore",
+            request_id="1" * 32, status=MOVE_STATUS_RESTORE_PENDING,
+            source_move_id=source_id,
+        )
+        await cache._db.execute(
+            "UPDATE move_history SET moved_at = ?, updated_at = ? WHERE request_id = ?",
+            (old, old, "1" * 32),
+        )
+        await cache._db.commit()
+
+        stale = await cache.get_stale_pending_moves(2000)
+        assert [r["move_reason"] for r in stale] == ["restore"]
+        assert stale[0]["id"] != source_id
+
+    async def test_count_outstanding_moves_counts_requests_and_sources(self, cache):
+        source_id = await _insert(cache, "/media/a.jpg", "/media/_Junk/a.jpg", "junk", "restore_pending")
+        await cache.record_file_move(
+            "/media/a.jpg", "/media/a.jpg", "restore",
+            request_id="1" * 32, status=MOVE_STATUS_RESTORE_PENDING,
+            source_move_id=source_id,
+        )
+        await cache.record_file_move("/media/b.jpg", "/media/_Junk/b.jpg", "junk")
+        assert await cache.count_outstanding_moves() == 2
+
+    async def test_record_and_get_source_move_id(self, cache):
+        source_id = await _insert(cache, "/media/a.jpg", "/media/_Junk/a.jpg", "junk", "completed")
+        await cache.record_file_move(
+            "/media/a.jpg", "/media/a.jpg", "restore",
+            request_id="1" * 32, status=MOVE_STATUS_RESTORE_PENDING,
+            source_move_id=source_id,
+        )
+        row = await cache.get_move_by_request_id("1" * 32)
+        assert row["source_move_id"] == source_id
+        by_id = await cache.get_move_by_id(source_id)
+        assert by_id["original_path"] == "/media/a.jpg"
+        assert await cache.get_move_by_id(99999) is None
+
+    async def test_reopen_move_for_restore_clears_restored_flag(self, cache):
+        move_id = await _insert(cache, "/media/a.jpg", "/media/_Junk/a.jpg", "junk", "cancelled")
+        await cache.mark_move_restored(move_id)
+        assert await cache.reopen_move_for_restore(move_id)
+        row = await cache.get_move_by_id(move_id)
+        assert row["restored"] == 0
+        assert row["status"] == MOVE_STATUS_RESTORE_PENDING
+        # In-flight (awaiting its restore request) -> not offered yet
+        assert await cache.get_pending_restores("_Junk") == []
+        # Released back to completed after a failed restore -> offered again
+        await cache.update_move_status(MOVE_STATUS_COMPLETED, move_id=move_id)
+        assert [m["id"] for m in await cache.get_pending_restores("_Junk")] == [move_id]
+
+
+# ─── index insert reservation guard ──────────────────────────────────────────
+
+
+class TestAddFileReservationGuard:
+    async def test_add_file_refused_while_move_pending(self, cache):
+        await cache.record_file_move(
+            "/media/a.jpg", "/media/_Junk/a.jpg", "junk",
+            request_id="1" * 32, status=MOVE_STATUS_PENDING,
+        )
+        assert await cache.add_file(_file_data("/media/a.jpg")) == 0
+        assert await cache.get_file_by_path("/media/a.jpg") is None
+
+    async def test_add_file_allowed_after_move_resolved(self, cache):
+        await cache.record_file_move(
+            "/media/a.jpg", "/media/_Junk/a.jpg", "junk",
+            request_id="1" * 32, status=MOVE_STATUS_PENDING,
+        )
+        await cache.update_move_status(MOVE_STATUS_FAILED, request_id="1" * 32, error="timeout")
+        assert await cache.add_file(_file_data("/media/a.jpg")) > 0
+        assert await cache.get_file_by_path("/media/a.jpg") is not None
+
+    async def test_add_file_updates_existing_row_when_no_move_pending(self, cache):
+        assert await cache.add_file(_file_data("/media/a.jpg")) > 0
+        assert await cache.add_file(_file_data("/media/a.jpg", size=200)) > 0
+        row = await cache.get_file_by_path("/media/a.jpg")
+        assert row["file_size"] == 200
+
+
+async def _insert(cache, original, new_path, reason, status):
+    await cache.record_file_move(original, new_path, reason, status=status)
+    rows = await cache._db.execute_fetchall("SELECT id FROM move_history ORDER BY id DESC LIMIT 1")
+    return rows[0][0]
+
+
+def _file_data(path, size=100):
+    return {
+        "path": path,
+        "filename": os.path.basename(path),
+        "folder": os.path.dirname(path),
+        "file_type": "image",
+        "file_size": size,
+        "modified_time": "2024-01-01T00:00:00",
+        "created_time": "2024-01-01T00:00:00",
+    }

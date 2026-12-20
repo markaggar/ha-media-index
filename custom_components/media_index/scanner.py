@@ -339,6 +339,14 @@ class MediaScanner:
                                     continue  # Don't overwrite with empty data
                         
                         file_id = await self.cache.add_file(metadata)
+                        if file_id <= 0:
+                            # A move request for this path was reserved while this
+                            # scan was in flight; add_file() refused the insert.
+                            _LOGGER.debug(
+                                "Skipping index insert for %s: move request pending",
+                                metadata['path'],
+                            )
+                            continue
                         files_added += 1
                         
                         _LOGGER.debug("💾 File added with ID %s: %s", file_id, metadata['path'])
@@ -550,7 +558,12 @@ class MediaScanner:
             # Add to database
             file_id = await self.cache.add_file(metadata)
             if file_id <= 0:
-                _LOGGER.warning("Failed to add file to database: %s", file_path)
+                if file_path in await self.cache.get_pending_move_paths():
+                    _LOGGER.debug(
+                        "Skipping scan of file with pending move request: %s", file_path
+                    )
+                else:
+                    _LOGGER.warning("Failed to add file to database: %s", file_path)
                 return False
             
             # Store EXIF/video metadata in exif_data table

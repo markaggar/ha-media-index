@@ -370,7 +370,10 @@ class TestRestoreOrdering:
         assert stats["completed"] == 1
         assert stats["inverse_restores"] == 1
         row = await _row(env, rid)
-        assert row["status"] == "completed"
+        # Reopened as unrestored and tracked as awaiting the inverse restore, so
+        # the quarantined file stays available to the restore services.
+        assert row["status"] == "restore_pending"
+        assert row["restored"] == 0
         assert await cache.get_file_by_path(original) is None
 
         # Inverse restore request was written to the spool
@@ -385,6 +388,7 @@ class TestRestoreOrdering:
         restore_row = await _row(env, restore_rid)
         assert restore_row["move_reason"] == "restore"
         assert restore_row["status"] == "restore_pending"
+        assert restore_row["source_move_id"] == row["id"]
 
         # Helper completes the inverse restore
         _write_result(spool, "done", restore_rid, "restore", "completed", dest_path="img.jpg")
@@ -392,6 +396,9 @@ class TestRestoreOrdering:
 
         assert stats2["completed"] == 1
         assert (await _row(env, restore_rid))["status"] == "completed"
+        source = await _row(env, rid)
+        assert source["status"] == "restored"
+        assert source["restored"] == 1
         assert original in scanner.scanned
 
     async def test_restore_after_completed_move(self, env):
@@ -536,3 +543,209 @@ class TestSharedSpoolRoot:
         finally:
             await cache_a.close()
             await cache_b.close()
+
+
+# ─── idempotency / cancellation / retry semantics ────────────────────────────
+
+
+class TestReplayAndRetry:
+    async def test_replayed_junk_result_does_not_undo_restore(self, env):
+        base, spool, cache, scanner = (
+            env["base"], env["spool"], env["cache"], env["scanner"]
+        )
+        rid = "a1" * 16
+        original = str(base / "img.jpg")
+        junk = str(base / "_Junk" / "img.jpg")
+        await cache.record_file_move(
+            original, junk, "junk", request_id=rid, status="pending"
+        )
+
+        # Helper completes the junk move; result is reconciled.
+        _write_result(spool, "done", rid, "junk", "completed", dest_path="_Junk/img.jpg")
+        await env["reconciler"].reconcile_once()
+        row = await _row(env, rid)
+        assert row["status"] == "completed"
+
+        # User restores the file (restore request queued + completed).
+        restore_rid = "b2" * 16
+        await cache.record_file_move(
+            original, original, "restore", request_id=restore_rid,
+            status="restore_pending", source_move_id=row["id"],
+        )
+        await cache.update_move_status("restore_pending", move_id=row["id"])
+        _write_result(spool, "done", restore_rid, "restore", "completed", dest_path="img.jpg")
+        await env["reconciler"].reconcile_once()
+        assert (await _row(env, rid))["status"] == "restored"
+        assert (await _row(env, rid))["restored"] == 1
+
+        # The restored file is back in the index and the old junk result is
+        # replayed (e.g. it could not be removed before an HA restart).
+        await cache.add_file(_file_data(original))
+        _write_result(spool, "done", rid, "junk", "completed", dest_path="_Junk/img.jpg")
+        stats = await env["reconciler"].reconcile_once()
+
+        assert stats["completed"] == 0
+        assert (await _row(env, rid))["status"] == "restored"
+        assert (await _row(env, rid))["restored"] == 1
+        assert await cache.get_file_by_path(original) is not None
+
+    async def test_replayed_restore_result_is_ignored(self, env):
+        base, spool, cache, scanner = (
+            env["base"], env["spool"], env["cache"], env["scanner"]
+        )
+        original = str(base / "img.jpg")
+        source_id = await _insert_move(
+            cache, original, str(base / "_Junk" / "img.jpg"), "junk", "restore_pending"
+        )
+        restore_rid = "c3" * 16
+        await cache.record_file_move(
+            original, original, "restore", request_id=restore_rid,
+            status="restore_pending", source_move_id=source_id,
+        )
+        _write_result(spool, "done", restore_rid, "restore", "completed", dest_path="img.jpg")
+        await env["reconciler"].reconcile_once()
+        assert len(scanner.scanned) == 1
+
+        _write_result(spool, "done", restore_rid, "restore", "completed", dest_path="img.jpg")
+        stats = await env["reconciler"].reconcile_once()
+        assert stats["completed"] == 0
+        assert len(scanner.scanned) == 1
+
+    async def test_restore_reconciles_exact_source_row(self, env):
+        """Two deletes of the same path: first completed, second failed. A restore
+        of the first must not touch the newer failed row."""
+        base, spool, cache = env["base"], env["spool"], env["cache"]
+        original = str(base / "img.jpg")
+        junk = str(base / "_Junk" / "img.jpg")
+        first = await _insert_move(cache, original, junk, "junk", "completed")
+        second = await _insert_move(cache, original, junk, "junk", "failed")
+        restore_rid = "d4" * 16
+        await cache.record_file_move(
+            original, original, "restore", request_id=restore_rid,
+            status="restore_pending", source_move_id=first,
+        )
+        await cache.update_move_status("restore_pending", move_id=first)
+
+        _write_result(spool, "done", restore_rid, "restore", "completed", dest_path="img.jpg")
+        await env["reconciler"].reconcile_once()
+
+        assert (await cache.get_move_by_id(first))["status"] == "restored"
+        assert (await cache.get_move_by_id(first))["restored"] == 1
+        assert (await cache.get_move_by_id(second))["status"] == "failed"
+        assert (await cache.get_move_by_id(second))["restored"] == 0
+
+    async def test_reconcile_error_keeps_result_for_retry(self, env):
+        base, spool, cache = env["base"], env["spool"], env["cache"]
+        rid = "e5" * 16
+        original = str(base / "img.jpg")
+        await cache.record_file_move(
+            original, str(base / "_Junk" / "img.jpg"), "junk", request_id=rid, status="pending"
+        )
+        _write_result(spool, "done", rid, "junk", "completed", dest_path="_Junk/img.jpg")
+
+        real_lookup = cache.get_move_by_request_id
+        calls = {"n": 0}
+
+        async def flaky_lookup(request_id):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise RuntimeError("database busy")
+            return await real_lookup(request_id)
+
+        cache.get_move_by_request_id = flaky_lookup
+        try:
+            stats = await env["reconciler"].reconcile_once()
+            assert stats["completed"] == 0
+            assert (spool / "done" / f"{rid}.json").exists()
+            assert (await real_lookup(rid))["status"] == "pending"
+
+            stats = await env["reconciler"].reconcile_once()
+            assert stats["completed"] == 1
+            assert not (spool / "done" / f"{rid}.json").exists()
+            assert (await real_lookup(rid))["status"] == "completed"
+        finally:
+            cache.get_move_by_request_id = real_lookup
+
+    async def test_failed_inverse_restore_leaves_source_restorable(self, env):
+        base, spool, cache = env["base"], env["spool"], env["cache"]
+        rid = "f6" * 16
+        original = str(base / "img.jpg")
+        junk = base / "_Junk" / "img.jpg"
+        junk.parent.mkdir(parents=True)
+        junk.write_text("moved by helper")
+        # The inverse restore cannot be queued because the original path is occupied
+        base.joinpath("img.jpg").write_text("recreated")
+
+        await cache.record_file_move(
+            original, str(junk), "junk", request_id=rid, status="pending"
+        )
+        await cache.update_move_status("cancelled", request_id=rid)
+        await cache.mark_move_restored((await _row(env, rid))["id"])
+
+        _write_result(spool, "done", rid, "junk", "completed", dest_path="_Junk/img.jpg")
+        stats = await env["reconciler"].reconcile_once()
+
+        assert stats["inverse_restores"] == 0
+        row = await _row(env, rid)
+        assert row["status"] == "completed"
+        assert row["restored"] == 0
+        # Still offered to the restore services
+        pending = [m for m in await cache.get_pending_restores("_Junk") if m["original_path"] == original]
+        assert [m["id"] for m in pending] == [row["id"]]
+
+
+class TestCancelPendingMove:
+    async def test_cancels_pending_request(self, env):
+        base, spool, cache, scanner = (
+            env["base"], env["spool"], env["cache"], env["scanner"]
+        )
+        rid = "17" * 16
+        original = str(base / "img.jpg")
+        await cache.record_file_move(
+            original, str(base / "_Junk" / "img.jpg"), "junk", request_id=rid, status="pending"
+        )
+        row = await _row(env, rid)
+
+        outcome = await env["reconciler"].async_cancel_pending_move(row["id"], rid)
+
+        assert outcome == "cancelled"
+        assert (spool / "cancelled" / f"{rid}.cancel").exists()
+        row = await _row(env, rid)
+        assert row["status"] == "cancelled"
+        assert row["restored"] == 1
+        assert scanner.scanned == [original]
+
+    async def test_already_handled_when_row_completed(self, env):
+        base, spool, cache = env["base"], env["spool"], env["cache"]
+        rid = "28" * 16
+        await cache.record_file_move(
+            str(base / "img.jpg"), str(base / "_Junk" / "img.jpg"), "junk",
+            request_id=rid, status="pending",
+        )
+        row = await _row(env, rid)
+        _write_result(spool, "done", rid, "junk", "completed", dest_path="_Junk/img.jpg")
+        await env["reconciler"].reconcile_once()
+
+        outcome = await env["reconciler"].async_cancel_pending_move(row["id"], rid)
+        assert outcome == "already_handled"
+        assert not (spool / "cancelled" / f"{rid}.cancel").exists()
+        assert (await _row(env, rid))["status"] == "completed"
+
+    async def test_marker_write_failure_leaves_row_pending(self, env):
+        base, cache = env["base"], env["cache"]
+        rid = "39" * 16
+        await cache.record_file_move(
+            str(base / "img.jpg"), str(base / "_Junk" / "img.jpg"), "junk",
+            request_id=rid, status="pending",
+        )
+        row = await _row(env, rid)
+
+        async def failing_cancel(request_id):
+            return False
+
+        env["mover"].cancel = failing_cancel
+        outcome = await env["reconciler"].async_cancel_pending_move(row["id"], rid)
+
+        assert outcome == "failed"
+        assert (await _row(env, rid))["status"] == "pending"
+        assert (await _row(env, rid))["restored"] == 0

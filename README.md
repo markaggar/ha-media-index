@@ -133,7 +133,7 @@ Backfills GPS coordinates into photos and videos that lack them by matching time
 NAS-side helper for **Spool Mode** (read-only media shares). It watches one shared spool folder per NAS, validates queued move requests from one or more Media Index instances, performs the actual `_Junk` / `_Edit` / restore moves under a NAS account, and writes results back for Home Assistant to reconcile.
 - Python 3.8+ standard library only; one helper serves every Media Index instance sharing the spool
 - Strict request validation (relative paths, symlinks, extensions, mapped media roots); only ever moves files between their original location and `_Junk`/`_Edit`
-- Runs from Synology Task Scheduler (`--once` on a schedule, or boot-up `--loop --sleep 5`)
+- Runs from the NAS task scheduler (`--once` on a schedule, or boot-up `--loop --sleep 5`)
 - See [`NAS_utils/MEDIA_INDEX_MOVE_AGENT.md`](NAS_utils/MEDIA_INDEX_MOVE_AGENT.md) for permissions, configuration, scheduler setup and troubleshooting
 
 ## Installation
@@ -288,7 +288,7 @@ By default (`move_mode: direct`) Media Index moves files itself with `shutil.mov
 
 **Configuration** — in **Settings → Devices & Services → Media Index → Configure**:
 - **File move mode** (`move_mode`): `direct` (default) or `spool`
-- **Spool folder** (`spool_folder`): filesystem path Home Assistant can write to, outside the media folder (e.g. `/share/MediaIndexSpooler`). One spool share per NAS can serve multiple Media Index instances: each instance automatically uses its own subfolder (e.g. `PhotoLibrary_01KRSCB3`) for inbox, cancel markers and results.
+- **Spool folder** (`spool_folder`): filesystem path Home Assistant can write to, outside the media folder (e.g. `/share/MediaIndexSpooler`). One spool share per NAS can serve multiple Media Index instances: each instance automatically uses its own subfolder (e.g. `PhotoLibrary_01KRSCB3J8A7ZP5GNEPRF3JJJK`) for inbox, cancel markers and results.
 - **Spool poll interval** (`spool_poll_interval`, default 5 s), **Maximum queued move requests** (`spool_max_pending`, default 200), **Pending move timeout** (`spool_pending_timeout_hours`, default 24 h)
 
 The helper is a separate install on the NAS and needs a `media_roots` map from each instance's HA base folder (its `media_path` sensor attribute) to the same folder as the NAS sees it. See [`NAS_utils/MEDIA_INDEX_MOVE_AGENT.md`](NAS_utils/MEDIA_INDEX_MOVE_AGENT.md) for the full setup (permissions, config, Synology Task Scheduler).
