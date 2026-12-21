@@ -5,6 +5,34 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.10.0] - 2026-12-20
+
+### Added
+
+- **Spool mode for read-only media shares**: New per-instance **File move mode** option (`move_mode`: `direct` default, or `spool`) and **Spool folder** option (`spool_folder`) let Media Index work while Home Assistant has read-only access to the media share. Instead of calling `shutil.move` inside Home Assistant, `delete_media`, `mark_for_edit`, `restore_edited_files` and `restore_deleted_files` write declarative JSON requests to a spool folder and reconcile result files written by a NAS-side helper. Direct mode is unchanged. Also new options: `spool_poll_interval` (default 5 s), `spool_max_pending` (default 200) and `spool_pending_timeout_hours` (default 24). One spool share per NAS can serve multiple Media Index instances: each entry automatically uses its own subfolder (e.g. `PhotoLibrary_01KRSCB3J8A7ZP5GNEPRF3JJJK`) for inbox, cancel markers and results.
+
+- **NAS move agent (`NAS_utils/media_index_move_agent.py`)**: Standalone Python 3.8+ helper (standard library only) for spool mode. Scans every instance subfolder under the shared spool root, validates requests strictly (per-instance `instances` map: each spool instance folder is bound to its HA `media_root` and NAS path — `unknown_instance` / `media_root_mismatch` otherwise; relative paths, realpath containment, symlink/extension/quarantine checks), honours cancel markers, performs `_Junk` / `_Edit` / restore moves atomically (collision suffixes for `_Junk`, overwrite semantics for `_Edit`), writes result files, maintains `_state/heartbeat.json`, and prunes old results. Run from Synology Task Scheduler with `--once` on a schedule or `--loop --sleep N` at boot. See `NAS_utils/MEDIA_INDEX_MOVE_AGENT.md`.
+
+- **Spool-mode service responses**: In spool mode `delete_media` and `mark_for_edit` return `status: "queued"` with a `request_id`; restore services return `queued` and `cancelled` counts and per-item `"queued"` / `"cancelled"` statuses. Restore requests made while a move is still pending cancel the pending request instead; if the helper already processed it, an inverse restore is queued automatically. Only one move request per file is queued at a time (a second delete/edit while the first is pending returns an error), the helper only restores a quarantined file to the path it was quarantined from, and a failed move whose file was put back into the index stops counting in `failed_moves` automatically.
+
+- **Spool sensor attributes**: The index sensor now reports `move_mode` and, in spool mode, `spool_folder`, `spool_instance`, `pending_moves`, `failed_moves`, `helper_last_seen` and `helper_stale`.
+
+- **Spool folder must belong to a running helper**: the spool folder must already contain the helper's heartbeat (`_state/heartbeat.json`) before Media Index prepares its subfolders, publishes a request or accepts the spool folder in the options flow. This proves the NAS share is mounted (an unmounted share leaves an empty mountpoint directory behind, into which requests would silently disappear); start the helper at least once before configuring spool mode. Changing the move mode or spool folder is refused only while moves or restore requests are still active — locally cancelled and timed-out requests no longer block the change (wait for `spool_pending_timeout_hours` if the helper has been decommissioned), and the options check keeps working when the integration could not load.
+
+- **`find_duplicate_files` in spool mode** reports duplicates whose junk move was queued for the NAS helper separately as `queued` (with `queued_request_ids`), instead of counting them in `deleted`.
+
+- **Favourites persisted to the file in spool mode (`rate` op)**: `mark_favorite` previously recorded the favourite in the database only when Home Assistant had read-only access to the media share. The NAS helper now supports an in-place `rate` operation that writes `EXIF:Rating` and `XMP:Rating` on JPEG files with ExifTool (mirroring direct mode's JPEG-only, in-place `write_rating`), verifies the values by reading them back, and advertises `ops` / `exiftool_version` in its heartbeat. Home Assistant queues a `rate` request only when the helper advertises it, so a helper without ExifTool (or an older helper) keeps favourites database-only instead of producing failed requests; a new rating supersedes one still pending for the same file, and rating writes in a pass are applied before any move of that file. `mark_favorite` returns `exif_update` (`queued`, `unsupported`, `unavailable` or `failed`) with `request_id` when queued. Config additions on the helper: `exiftool`, `rating_extensions` (default `.jpg`, `.jpeg`) and `exiftool_timeout`.
+
+### Changed
+
+- **File operations go through a `FileMover` abstraction**: Direct moves are handled by `DirectMover` (existing behaviour), spooled moves by `SpoolMover` and result reconciliation by `SpoolReconciler`. `move_history` gains `request_id`, `status`, `error` and `updated_at`; the scanner and watcher skip files with a pending move so they cannot reappear before the helper runs.
+
+- **Direct-mode read-only media shares**: A `PermissionError` in direct mode now returns an error mentioning the read-only share and pointing to `move_mode: spool`; it does not silently fall back.
+
+### Fixed
+
+- **Manifest validation (hassfest)**: Removed `mutagen>=1.47.0` from `manifest.json` requirements. `mutagen` ships as a dependency of Home Assistant itself and must not be listed by a custom integration; the optional `mutagen` import in `video_parser.py` continues to work because Home Assistant provides it.
+
 ## [1.9.2] - 2026-07-28
 
 ### Added

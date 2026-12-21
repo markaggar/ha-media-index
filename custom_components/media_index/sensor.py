@@ -13,7 +13,10 @@ from .const import (
     CONF_MEDIA_SOURCE_URI,
     CONF_GEOCODE_ENABLED,
     CONF_WATCHED_FOLDERS,
+    CONF_MOVE_MODE,
+    CONF_SPOOL_FOLDER,
     DEFAULT_GEOCODE_ENABLED,
+    DEFAULT_MOVE_MODE,
     ATTR_SCAN_STATUS,
     ATTR_LAST_SCAN_TIME,
     ATTR_TOTAL_FOLDERS,
@@ -140,7 +143,7 @@ class MediaIndexTotalFilesSensor(SensorEntity):
             cast_targets = []
             cast_active = False
 
-        self._attr_extra_state_attributes = {
+        attributes = {
             ATTR_SCAN_STATUS: scan_status,
             ATTR_LAST_SCAN_TIME: stats.get("last_scan_time"),
             ATTR_TOTAL_FOLDERS: stats.get("total_folders", 0),
@@ -159,3 +162,20 @@ class MediaIndexTotalFilesSensor(SensorEntity):
             "cast_active": cast_active,
             "cast_targets": cast_targets,
         }
+
+        # File move / spool state
+        move_mode = config.get(CONF_MOVE_MODE, DEFAULT_MOVE_MODE)
+        attributes["move_mode"] = move_mode
+        reconciler = self.hass.data[DOMAIN][self._entry.entry_id].get("reconciler")
+        if reconciler is not None:
+            last_seen = reconciler.helper_last_seen
+            attributes["spool_folder"] = config.get(CONF_SPOOL_FOLDER, "")
+            attributes["spool_instance"] = reconciler.instance_name
+            attributes["pending_moves"] = await cache_manager.count_pending_moves()
+            attributes["failed_moves"] = await cache_manager.count_failed_moves()
+            attributes["helper_last_seen"] = (
+                datetime.fromtimestamp(last_seen).isoformat() if last_seen else None
+            )
+            attributes["helper_stale"] = reconciler.helper_stale
+
+        self._attr_extra_state_attributes = attributes
