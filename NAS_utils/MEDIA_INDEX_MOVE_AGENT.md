@@ -55,6 +55,30 @@ own `<instance>` subfolder by configuring the **same** `spool_folder` in every M
 Index entry. The instance folder name is shown on the Media Index sensor as
 `spool_instance` (and `spool_folder` is the shared root).
 
+### Trust boundary of the spool share
+
+`media_roots` is **one global map for the whole helper** — it is not scoped per instance
+or per Home Assistant. A request is matched only on the `media_root` string it carries,
+and the helper cannot tell which Home Assistant (or other writer) put the request into
+its instance folder. So **any principal that can write to `<spool_root>` can ask the
+helper to act on any mapped media root** — every Home Assistant configured with the same
+`spool_folder`, and anything else with write access to the share.
+
+Add a root to `media_roots` only if every such principal should be allowed to move files
+in it. What any writer can do is still confined to the four fixed operations inside a
+mapped root — nothing is ever unlinked, `junk` and `restore` never replace an existing
+file, restores are pinned to the origin ledger, and `rate` only rewrites JPEG rating
+tags — but the helper does not attribute or cap requests per writer: the queue cap
+(`spool_max_pending`) and the pending-path reservation live in Home Assistant, not in the
+helper.
+
+Do **not** share a spool root between Home Assistant instances you trust differently
+(e.g. production and a dev/test copy): adding a prod media root so that Prod can use
+spool mode also lets every other writer of that spool share request moves in it. Give
+each trust level its own spool root and helper config (each helper's `media_roots` then
+lists only that group's roots). Per-instance root scoping in the helper (e.g. an
+`instance_roots` allowlist) is not implemented.
+
 ## Configuration
 
 `media_index_move_agent.py` looks for `media_index_move_agent.json` next to the script
@@ -76,7 +100,7 @@ by default; pass `--config PATH` to use another file.
 | Field | Required | Description |
 |---|---|---|
 | `spool_root` | yes | NAS path of the spool share (what Home Assistant sees as `spool_folder`). |
-| `media_roots` | yes | Maps each instance's Home Assistant `base_folder` (the `media_root` field in requests, also the sensor's `media_path` attribute) to the same folder as the NAS sees it. Requests for an unmapped `media_root` are rejected with `unsupported_media_root`. |
+| `media_roots` | yes | Maps each instance's Home Assistant `base_folder` (the `media_root` field in requests, also the sensor's `media_path` attribute) to the same folder as the NAS sees it. Requests for an unmapped `media_root` are rejected with `unsupported_media_root`. The map is global to the helper (not per instance) — see [Trust boundary of the spool share](#trust-boundary-of-the-spool-share). |
 | `allowed_extensions` | no | List of allowed media extensions. Defaults to the Media Index media types (`.jpg`, `.jpeg`, `.png`, …, `.mp4`, `.mov`, …). An empty list disables the extension filter. |
 | `retention_days` | no | Prune processed result files, cancel markers and stale journals older than this many days (default 30, `0` disables). |
 | `log_file` | no | Log file path (also logs to stderr). |
@@ -205,7 +229,7 @@ HA-writable spool share in `state_dir`; a journal planted in `processing/` is ig
 | Symptom | Check |
 |---|---|
 | `helper_stale` stays true | Is the task running? Does `spool_root` in the helper config match the HA `spool_folder` mount? Is `_state/heartbeat.json` being updated? |
-| `unsupported_media_root` in `failed/` | `media_roots` in the helper config must contain the exact `media_root` string from the request — the instance's `media_path` sensor attribute. |
+| `unsupported_media_root` in `failed/` | `media_roots` in the helper config must contain the exact `media_root` string from the request — the instance's `media_path` sensor attribute. The map is global: one entry serves every instance and every writer of the spool share that uses the same HA path (see [Trust boundary of the spool share](#trust-boundary-of-the-spool-share)). |
 | `Permission denied` in the helper log | Helper user needs write access to the media share (and the `_Junk`/`_Edit` folders) and to `<spool_root>/<instance>`. |
 | `Another ... run holds the lock` | A previous pass is still running (slow NAS or long retention prune); overlapping scheduled runs are skipped safely. |
 | Request rejected with `invalid_request_id` / `unsupported_version` | Helper version out of date with the integration — redeploy `media_index_move_agent.py`. |
