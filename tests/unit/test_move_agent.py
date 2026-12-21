@@ -57,7 +57,7 @@ def env(tmp_path):
     state_dir = tmp_path / "agent_state"
     config = {
         "spool_root": str(spool),
-        "media_roots": {MEDIA_ROOT_KEY: str(media)},
+        "instances": {INSTANCE: {"media_root": MEDIA_ROOT_KEY, "nas_path": str(media)}},
         "allowed_extensions": _agent_mod.DEFAULT_MEDIA_EXTENSIONS,
         "retention_days": 30,
         "state_dir": str(state_dir),
@@ -338,24 +338,84 @@ class TestCli:
 # ─── load_config ─────────────────────────────────────────────────────────────
 
 
+INSTANCES = {
+    "PhotoLibrary_01krscb3": {
+        "media_root": "/media/x",
+        "nas_path": "/volume1/x",
+    }
+}
+
+
 class TestLoadConfig:
     def test_missing_spool_root_raises(self, tmp_path):
         cfg = tmp_path / "c.json"
-        cfg.write_text(json.dumps({"media_roots": {"/a": "/volume1/a"}}))
+        cfg.write_text(json.dumps({"instances": INSTANCES}))
         with pytest.raises(ValueError):
             load_config(str(cfg))
 
-    def test_missing_media_roots_raises(self, tmp_path):
+    def test_missing_instances_raises(self, tmp_path):
         cfg = tmp_path / "c.json"
         cfg.write_text(json.dumps({"spool_root": str(tmp_path)}))
         with pytest.raises(ValueError):
             load_config(str(cfg))
 
-    def test_valid_config_normalises_extensions(self, tmp_path):
+    def test_legacy_media_roots_rejected(self, tmp_path):
         cfg = tmp_path / "c.json"
         cfg.write_text(json.dumps({
             "spool_root": str(tmp_path / "spool"),
             "media_roots": {"/media/x": "/volume1/x"},
+        }))
+        with pytest.raises(ValueError, match="instances"):
+            load_config(str(cfg))
+
+    def test_invalid_instance_name_raises(self, tmp_path):
+        cfg = tmp_path / "c.json"
+        cfg.write_text(json.dumps({
+            "spool_root": str(tmp_path / "spool"),
+            "instances": {"bad name!": {"media_root": "/media/x", "nas_path": "/volume1/x"}},
+        }))
+        with pytest.raises(ValueError):
+            load_config(str(cfg))
+
+    @pytest.mark.parametrize("entry", [
+        "not-an-object",
+        {},
+        {"media_root": "/media/x"},
+        {"nas_path": "/volume1/x"},
+        {"media_root": "", "nas_path": "/volume1/x"},
+        {"media_root": "/media/x", "nas_path": "  "},
+        {"media_root": "/media/x", "nas_path": "/volume1/x", "extra": 1},
+    ])
+    def test_malformed_instance_entry_raises(self, tmp_path, entry):
+        cfg = tmp_path / "c.json"
+        cfg.write_text(json.dumps({
+            "spool_root": str(tmp_path / "spool"),
+            "instances": {"PhotoLibrary_01krscb3": entry},
+        }))
+        with pytest.raises(ValueError):
+            load_config(str(cfg))
+
+    def test_instances_loaded_per_instance(self, tmp_path):
+        cfg = tmp_path / "c.json"
+        cfg.write_text(json.dumps({
+            "spool_root": str(tmp_path / "spool"),
+            "instances": {
+                "OneDrive_01AAAA": {"media_root": "/media/photo/OneDrive", "nas_path": "/volume1/a"},
+                "OneDrive_01BBBB": {"media_root": "/media/photo/OneDrive", "nas_path": "/volume1/b"},
+            },
+        }))
+        loaded = load_config(str(cfg))
+        assert loaded["instances"] == {
+            "OneDrive_01AAAA": {"media_root": "/media/photo/OneDrive", "nas_path": "/volume1/a"},
+            "OneDrive_01BBBB": {"media_root": "/media/photo/OneDrive", "nas_path": "/volume1/b"},
+        }
+        assert "media_roots" not in loaded
+
+    def test_valid_config_normalises_extensions(self, tmp_path):
+        cfg = tmp_path / "c.json"
+        cfg.write_text(json.dumps({
+            "spool_root": str(tmp_path / "spool"),
+            "instances": INSTANCES,
             "allowed_extensions": ["JPG", ".png"],
             "retention_days": 10,
         }))
@@ -367,7 +427,7 @@ class TestLoadConfig:
         cfg = tmp_path / "c.json"
         cfg.write_text(json.dumps({
             "spool_root": str(tmp_path / "spool"),
-            "media_roots": {"/media/x": "/volume1/x"},
+            "instances": INSTANCES,
             "exiftool": "/volume1/photo/scripts/exiftool/exiftool",
             "rating_extensions": ["JPG"],
         }))
@@ -379,7 +439,7 @@ class TestLoadConfig:
         cfg = tmp_path / "c.json"
         cfg.write_text(json.dumps({
             "spool_root": str(tmp_path / "spool"),
-            "media_roots": {"/media/x": "/volume1/x"},
+            "instances": INSTANCES,
             "exiftool": "   ",
         }))
         with pytest.raises(ValueError):
@@ -389,7 +449,7 @@ class TestLoadConfig:
         cfg = tmp_path / "c.json"
         cfg.write_text(json.dumps({
             "spool_root": str(tmp_path / "spool"),
-            "media_roots": {"/media/x": "/volume1/x"},
+            "instances": INSTANCES,
             "state_dir": str(tmp_path / "spool" / "state"),
         }))
         with pytest.raises(ValueError):
@@ -401,7 +461,7 @@ class TestLoadConfig:
         spool.mkdir()
         cfg.write_text(json.dumps({
             "spool_root": str(spool),
-            "media_roots": {"/media/x": "/volume1/x"},
+            "instances": INSTANCES,
             "state_dir": str(spool),
         }))
         with pytest.raises(ValueError):
@@ -462,20 +522,115 @@ class TestJunkAndEdit:
         env["agent"].run_once()
         assert _result(env, _rid(), "failed")["error"] == "already_quarantined"
 
-    def test_multiple_instances_processed_separately(self, env):
+    def test_multiple_instances_processed_separately(self, env, tmp_path):
         media = env["media"]
+        other_media = tmp_path / "nas_media_other"
+        other_media.mkdir()
         other_dir = env["spool"] / "OtherInstance_12345678"
         (other_dir / "inbox").mkdir(parents=True)
+        config = dict(env["config"])
+        config["instances"] = dict(config["instances"])
+        config["instances"]["OtherInstance_12345678"] = {
+            "media_root": MEDIA_ROOT_KEY,
+            "nas_path": str(other_media),
+        }
+        agent = MoveAgent(config)
         _write_media(media / "a.jpg")
-        _write_media(media / "b.jpg")
+        _write_media(other_media / "b.jpg")
         _enqueue(env, _request_payload(_rid("a"), "junk", "a.jpg"))
         payload_b = _request_payload(_rid("b"), "junk", "b.jpg", instance="OtherInstance_12345678")
         (other_dir / "inbox" / f"{_rid('b')}.json").write_text(json.dumps(payload_b))
-        stats = env["agent"].run_once()
+        stats = agent.run_once()
         assert stats["completed"] == 2
+        assert (media / "_Junk" / "a.jpg").exists()
+        assert (other_media / "_Junk" / "b.jpg").exists()
         assert _result(env, _rid("a"))["status"] == "completed"
         res_b = json.loads((other_dir / "done" / f"{_rid('b')}.json").read_text())
         assert res_b["status"] == "completed"
+
+
+class TestInstanceMapping:
+    """The helper resolves each request through its own spool instance mapping."""
+
+    def _agent_for(self, env, tmp_path, extra_instances):
+        config = dict(env["config"])
+        config["instances"] = dict(config["instances"], **extra_instances)
+        config["spool_root"] = str(env["spool"])
+        config["state_dir"] = str(tmp_path / "state_multi")
+        return MoveAgent(config)
+
+    def test_mismatched_media_root_rejected(self, env):
+        src = _write_media(env["media"] / "img.jpg")
+        _enqueue(env, _request_payload(_rid(), "junk", "img.jpg", media_root="/media/elsewhere"))
+        stats = env["agent"].run_once()
+        assert stats["failed"] == 1
+        assert _result(env, _rid(), "failed")["error"] == "media_root_mismatch"
+        assert src.exists()
+
+    def test_unconfigured_instance_rejected(self, env):
+        other = "Unmapped_0123456789"
+        (env["spool"] / other / "inbox").mkdir(parents=True)
+        src = _write_media(env["media"] / "img.jpg")
+        payload = _request_payload(_rid(), "junk", "img.jpg", instance=other)
+        (env["spool"] / other / "inbox" / f"{_rid()}.json").write_text(json.dumps(payload))
+        stats = env["agent"].run_once()
+        assert stats["failed"] == 1
+        result = json.loads((env["spool"] / other / "failed" / f"{_rid()}.json").read_text())
+        assert result["error"] == "unknown_instance"
+        assert src.exists()
+
+    def test_same_media_root_string_resolves_per_instance(self, env, tmp_path):
+        """Two HAs sharing an HA-side base_folder can map to different NAS trees."""
+        media_a = env["media"]
+        media_b = tmp_path / "nas_media_b"
+        media_b.mkdir()
+        other = "OneDrive_01BBBBBBBB"
+        (env["spool"] / other / "inbox").mkdir(parents=True)
+        agent = self._agent_for(
+            env, tmp_path,
+            {other: {"media_root": MEDIA_ROOT_KEY, "nas_path": str(media_b)}},
+        )
+        _write_media(media_a / "img.jpg", "A")
+        _write_media(media_b / "img.jpg", "B")
+        _enqueue(env, _request_payload(_rid("a"), "junk", "img.jpg"))
+        payload_b = _request_payload(_rid("b"), "junk", "img.jpg", instance=other)
+        (env["spool"] / other / "inbox" / f"{_rid('b')}.json").write_text(json.dumps(payload_b))
+        stats = agent.run_once()
+        assert stats["completed"] == 2
+        assert (media_a / "_Junk" / "img.jpg").read_text() == "A"
+        assert (media_b / "_Junk" / "img.jpg").read_text() == "B"
+        # instance B's request cannot reach instance A's tree (and vice versa)
+        _write_media(media_a / "only_a.jpg", "secret")
+        payload = _request_payload(_rid("c"), "junk", "only_a.jpg", instance=other)
+        (env["spool"] / other / "inbox" / f"{_rid('c')}.json").write_text(json.dumps(payload))
+        stats = agent.run_once()
+        assert stats["failed"] == 1
+        result = json.loads((env["spool"] / other / "failed" / f"{_rid('c')}.json").read_text())
+        assert result["error"] == "not_found"
+        assert (media_a / "only_a.jpg").exists()
+        assert not (media_a / "_Junk" / "only_a.jpg").exists()
+
+    def test_rate_uses_instance_mapping(self, env, tmp_path):
+        media_a = env["media"]
+        media_b = tmp_path / "nas_media_b"
+        media_b.mkdir()
+        other = "OneDrive_01BBBBBBBB"
+        (env["spool"] / other / "inbox").mkdir(parents=True)
+        agent = self._agent_for(
+            env, tmp_path,
+            {other: {"media_root": MEDIA_ROOT_KEY, "nas_path": str(media_b)}},
+        )
+        _write_media(media_a / "shot.jpg", "jpegA")
+        shot_b = _write_media(media_b / "shot.jpg", "jpegB")
+        payload = _rate_payload(_rid("b"), "shot.jpg", 5)
+        payload["instance"] = other
+        (env["spool"] / other / "inbox" / f"{_rid('b')}.json").write_text(json.dumps(payload))
+        agent.exiftool = None
+        stats = agent.run_once()
+        # no exiftool configured -> rate rejected, but resolved through the right mapping
+        result = json.loads((env["spool"] / other / "failed" / f"{_rid('b')}.json").read_text())
+        assert result["error"] == "rating_tool_unavailable"
+        assert shot_b.exists() and (media_a / "shot.jpg").exists()
 
 
 class TestRestore:
@@ -603,11 +758,11 @@ class TestValidation:
         env["agent"].run_once()
         assert _result(env, _rid(), "failed")["error"] == "not_found"
 
-    def test_unsupported_media_root(self, env):
+    def test_media_root_not_mapped_to_instance(self, env):
         _write_media(env["media"] / "img.jpg")
         _enqueue(env, _request_payload(_rid(), "junk", "img.jpg", media_root="/media/unknown"))
         env["agent"].run_once()
-        assert _result(env, _rid(), "failed")["error"] == "unsupported_media_root"
+        assert _result(env, _rid(), "failed")["error"] == "media_root_mismatch"
         assert (env["media"] / "img.jpg").exists()
 
     def test_unsupported_version(self, env):
@@ -1290,7 +1445,7 @@ class TestStorageAndSpecialFiles:
         cfg = tmp_path / "config.json"
         cfg.write_text(json.dumps({
             "spool_root": str(tmp_path / "missing_spool"),
-            "media_roots": {MEDIA_ROOT_KEY: str(tmp_path)},
+            "instances": {INSTANCE: {"media_root": MEDIA_ROOT_KEY, "nas_path": str(tmp_path)}},
             "state_dir": str(tmp_path / "state"),
         }), encoding="utf-8")
         assert _agent_mod.main(["--config", str(cfg), "--once"]) == 1
@@ -1299,7 +1454,7 @@ class TestStorageAndSpecialFiles:
         cfg = tmp_path / "c.json"
         cfg.write_text(json.dumps({
             "spool_root": str(tmp_path / "spool"),
-            "media_roots": {"/media/x": "/volume1/x"},
+            "instances": INSTANCES,
         }))
         loaded = load_config(str(cfg))
         assert loaded["state_dir"] == str(tmp_path / _agent_mod.DEFAULT_STATE_DIR_NAME)
@@ -1308,7 +1463,7 @@ class TestStorageAndSpecialFiles:
         cfg = tmp_path / "c.json"
         cfg.write_text(json.dumps({
             "spool_root": str(tmp_path / "spool"),
-            "media_roots": {"/media/x": "/volume1/x"},
+            "instances": INSTANCES,
             "state_dir": str(tmp_path / "custom_state"),
         }))
         assert load_config(str(cfg))["state_dir"] == str(tmp_path / "custom_state")

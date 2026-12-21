@@ -53,31 +53,37 @@ so a separate Home Assistant account can write inbox requests and delete process
 Several Media Index instances on the same NAS share one `<spool_root>`; each gets its
 own `<instance>` subfolder by configuring the **same** `spool_folder` in every Media
 Index entry. The instance folder name is shown on the Media Index sensor as
-`spool_instance` (and `spool_folder` is the shared root).
+`spool_instance` (and `spool_folder` is the shared root). Each instance must be listed
+in the helper's `instances` map, which binds it to its media root — see
+[Trust boundary of the spool share](#trust-boundary-of-the-spool-share).
 
 ### Trust boundary of the spool share
 
-`media_roots` is **one global map for the whole helper** — it is not scoped per instance
-or per Home Assistant. A request is matched only on the `media_root` string it carries,
-and the helper cannot tell which Home Assistant (or other writer) put the request into
-its instance folder. So **any principal that can write to `<spool_root>` can ask the
-helper to act on any mapped media root** — every Home Assistant configured with the same
-`spool_folder`, and anything else with write access to the share.
+`instances` is keyed by the spool instance folder name (`<slug>_<entry id>`, shown on the
+Media Index sensor as `spool_instance`), so every request is resolved through the mapping
+of the instance folder it was found in. A request may only use the `media_root` bound to
+its own instance (`unknown_instance` when the instance is not listed, `media_root_mismatch`
+when the request names a different root). That removes the ambiguity of a map keyed by the
+HA-side path: two Home Assistant installs — or two entries — that use the same
+`base_folder` string can be mapped to different NAS trees, and a misconfigured entry
+cannot reach another instance's files.
 
-Add a root to `media_roots` only if every such principal should be allowed to move files
-in it. What any writer can do is still confined to the four fixed operations inside a
-mapped root — nothing is ever unlinked, `junk` and `restore` never replace an existing
-file, restores are pinned to the origin ledger, and `rate` only rewrites JPEG rating
-tags — but the helper does not attribute or cap requests per writer: the queue cap
-(`spool_max_pending`) and the pending-path reservation live in Home Assistant, not in the
-helper.
+That binding is **not** a boundary between Home Assistants that share one spool share:
+the instance folder is not authenticated, so any principal that can write to
+`<spool_root>` can put a request into any instance's `inbox/` and the helper will process
+it as that instance — every Home Assistant configured with the same `spool_folder`, and
+anything else with write access to the share. What any writer can do is still confined to
+the four fixed operations inside a mapped root (nothing is ever unlinked, `junk` and
+`restore` never replace an existing file, restores are pinned to the origin ledger,
+`rate` only rewrites JPEG rating tags), but the helper does not attribute or cap requests
+per writer: the queue cap (`spool_max_pending`) and the pending-path reservation live in
+Home Assistant, not in the helper.
 
 Do **not** share a spool root between Home Assistant instances you trust differently
-(e.g. production and a dev/test copy): adding a prod media root so that Prod can use
-spool mode also lets every other writer of that spool share request moves in it. Give
-each trust level its own spool root and helper config (each helper's `media_roots` then
-lists only that group's roots). Per-instance root scoping in the helper (e.g. an
-`instance_roots` allowlist) is not implemented.
+(e.g. production and a dev/test copy): every writer of that spool share can request moves
+in every root any of the instances in `instances` is mapped to. Give each trust level its
+own spool root and helper config (each helper's `instances` then lists only that group's
+instances).
 
 ## Configuration
 
@@ -87,9 +93,15 @@ by default; pass `--config PATH` to use another file.
 ```json
 {
   "spool_root": "/volume1/MediaIndexSpooler",
-  "media_roots": {
-    "/media/shareddata/TestPictures/PhotoLibrary": "/volume1/SharedData/TestPictures/PhotoLibrary",
-    "/media/photo/OneDrive": "/volume1/photo/OneDrive"
+  "instances": {
+    "PhotoLibrary_01KRSCB3J8A7ZP5GNEPRF3JJJK": {
+      "media_root": "/media/shareddata/TestPictures/PhotoLibrary",
+      "nas_path": "/volume1/SharedData/TestPictures/PhotoLibrary"
+    },
+    "OneDrive_01KDCNKVPJHYE2SVAPTJP1CKQ0": {
+      "media_root": "/media/photo/OneDrive",
+      "nas_path": "/volume1/photo/OneDrive"
+    }
   },
   "retention_days": 30,
   "log_file": "/volume1/photo/scripts/media_index_move_agent.log",
@@ -100,7 +112,7 @@ by default; pass `--config PATH` to use another file.
 | Field | Required | Description |
 |---|---|---|
 | `spool_root` | yes | NAS path of the spool share (what Home Assistant sees as `spool_folder`). |
-| `media_roots` | yes | Maps each instance's Home Assistant `base_folder` (the `media_root` field in requests, also the sensor's `media_path` attribute) to the same folder as the NAS sees it. Requests for an unmapped `media_root` are rejected with `unsupported_media_root`. The map is global to the helper (not per instance) — see [Trust boundary of the spool share](#trust-boundary-of-the-spool-share). |
+| `instances` | yes | Maps each spool instance folder name (the sensor's `spool_instance` attribute) to `{"media_root": ..., "nas_path": ...}`: the HA `base_folder` that instance sends in requests (also the sensor's `media_path` attribute) and the same folder as the NAS sees it. An instance that is not listed is rejected with `unknown_instance`; a request whose `media_root` differs from its instance's entry is rejected with `media_root_mismatch`. The instance name embeds the config entry id, so a deleted and re-added Media Index entry gets a new name. See [Trust boundary of the spool share](#trust-boundary-of-the-spool-share). |
 | `allowed_extensions` | no | List of allowed media extensions. Defaults to the Media Index media types (`.jpg`, `.jpeg`, `.png`, …, `.mp4`, `.mov`, …). An empty list disables the extension filter. |
 | `retention_days` | no | Prune processed result files, cancel markers and stale journals older than this many days (default 30, `0` disables). |
 | `log_file` | no | Log file path (also logs to stderr). |
@@ -112,7 +124,9 @@ by default; pass `--config PATH` to use another file.
 
 To find the NAS path of a media share, open a shell on the NAS and look under
 `/volume1`; the HA `base_folder` of each Media Index entry is shown on its sensor as
-`media_path`.
+`media_path`, and the spool instance folder name (the key in `instances`) as
+`spool_instance`. With spool mode enabled the spool subfolder
+`<spool_root>/<spool_instance>` already exists (or is listed under the spool share).
 
 ## Usage
 
@@ -159,7 +173,7 @@ permission/config errors, then enable the task.
 ## How requests are processed
 
 1. Scans every `<spool_root>/<instance>/{processing,inbox}` for `<32-hex>.json` requests (ignores dotfiles, journals and foreign names). Inbox `rate` requests are handled first in a pass, before inbox moves, so a rating queued just before a delete/edit lands in the file before it moves.
-2. Validates the request: `version` must be `2`, `request_id` must be 32 hex chars and match the filename, `instance` must match the folder, `op` ∈ `junk|edit|restore|rate`, `media_root` must be in `media_roots`, `path` (and `restore_target`) must be safe relative POSIX paths.
+2. Validates the request: `version` must be `2`, `request_id` must be 32 hex chars and match the filename, `instance` must match the folder, `op` ∈ `junk|edit|restore|rate`, the instance must be listed in `instances` and `media_root` must equal its configured `media_root`, `path` (and `restore_target`) must be safe relative POSIX paths.
 3. Resolves the source inside the mapped NAS media root, rejects symlinks, non-regular files, paths escaping the root, disallowed extensions, and sources already inside `_Junk`/`_Edit` (for junk/edit/rate).
 4. Honours `cancelled/<id>.cancel` (returns `status: "cancelled"` without touching the file).
 5. Writes a journal (`<state_dir>/<instance>/<id>.journal`, state `executing`, chosen destination — file and directory fsynced) before moving. Destinations are published **without ever replacing an existing file**: `junk` and `restore` use a hard link (atomic, fails if the destination exists) followed by unlinking the source, with a cross-volume fallback that copies to an exclusive temp file and links that into place (or creates the destination with `O_EXCL` on filesystems without hard links). A file another writer creates between planning and publishing is therefore never destroyed: `junk` steps over a taken name with the next `_1`, `_2`, … suffix, `restore` fails with `dest_exists`. Only `edit` replaces an existing destination (`os.replace`, cross-volume via temp + `os.replace`), which is the documented `_Edit` overwrite. The source and destination directories are fsynced before completion is recorded:
@@ -168,7 +182,7 @@ permission/config errors, then enable the task.
    - `restore`: from `_Junk`/`_Edit` back to `restore_target` (parent dirs created; destination must not exist)
 
    A collision-stepped destination is written to the journal *before* it is published, so an interruption can never make recovery credit an unrelated file at the old name. Restores are pinned: every junk/edit move records `quarantined path → original path` in the private origin ledger (`<state_dir>/<instance>/origins.json`, outside the HA-writable share), and a restore whose `restore_target` differs from the recorded origin fails with `restore_target_mismatch` — a compromised Home Assistant cannot rename a photo by queueing a junk move and a restore to an arbitrary path. Files quarantined before the ledger existed have no entry and are restored with a warning.
-6. Marks the journal `moved`, writes the result atomically into `<instance>/done/` (`completed`/`cancelled`) or `<instance>/failed/` with an error code (`not_found`, `dest_exists`, `path_outside_root`, `symlink_rejected`, `unsupported_media_root`, `unsupported_version`, `instance_mismatch`, `invalid_path`, `already_quarantined`, `unsupported_extension`, `move_failed`, …), and only then removes the request and journal. Results are published world-readable (`0644`) so a separate Home Assistant account can read them; journals stay `0600`.
+6. Marks the journal `moved`, writes the result atomically into `<instance>/done/` (`completed`/`cancelled`) or `<instance>/failed/` with an error code (`not_found`, `dest_exists`, `path_outside_root`, `symlink_rejected`, `unknown_instance`, `media_root_mismatch`, `unsupported_version`, `instance_mismatch`, `invalid_path`, `already_quarantined`, `unsupported_extension`, `move_failed`, …), and only then removes the request and journal. Results are published world-readable (`0644`) so a separate Home Assistant account can read them; journals stay `0600`.
 7. If a run is interrupted after the move but before the result is published, the next pass replays the outcome from the journal (state `moved` → `completed`, including for `edit` so a newer file that reappeared at the source cannot overwrite the published `_Edit` copy; state `executing` → re-validate the paths, check source/destination, and only unlink the source when the destination is verifiably this source's published copy — the same inode, or identical contents compared byte for byte). If the destination was published but the source could not be removed, the request and journal are kept so the next pass finishes it instead of reporting a failure. A request whose media root is temporarily unavailable is deferred (not failed) while it still has a journal, so a recorded move is replayed once the volume returns. A request whose result could not be written is kept for retry. Retention pruning never deletes a journal whose request is still in `processing/`; journals are otherwise removed as soon as their request finishes or is gone.
 8. Updates `_state/heartbeat.json` (including `ops` and `exiftool_version`); requests left in `processing/` by an interrupted run are recovered on the next pass.
 
@@ -229,7 +243,8 @@ HA-writable spool share in `state_dir`; a journal planted in `processing/` is ig
 | Symptom | Check |
 |---|---|
 | `helper_stale` stays true | Is the task running? Does `spool_root` in the helper config match the HA `spool_folder` mount? Is `_state/heartbeat.json` being updated? |
-| `unsupported_media_root` in `failed/` | `media_roots` in the helper config must contain the exact `media_root` string from the request — the instance's `media_path` sensor attribute. The map is global: one entry serves every instance and every writer of the spool share that uses the same HA path (see [Trust boundary of the spool share](#trust-boundary-of-the-spool-share)). |
+| `unknown_instance` in `failed/` | The spool instance folder is not in the helper's `instances` config. Copy the sensor's `spool_instance` value as the key and map it to the instance's `media_path` and NAS path. A deleted and re-added Media Index entry gets a new entry id, hence a new spool folder name. |
+| `media_root_mismatch` in `failed/` | The instance is listed in `instances` but the request names a different `media_root` — the mapping is stale (e.g. the instance's base folder changed); update `media_root` in that instance's entry. |
 | `Permission denied` in the helper log | Helper user needs write access to the media share (and the `_Junk`/`_Edit` folders) and to `<spool_root>/<instance>`. |
 | `Another ... run holds the lock` | A previous pass is still running (slow NAS or long retention prune); overlapping scheduled runs are skipped safely. |
 | Request rejected with `invalid_request_id` / `unsupported_version` | Helper version out of date with the integration — redeploy `media_index_move_agent.py`. |

@@ -134,12 +134,43 @@ def load_config(path):
     if not isinstance(spool_root, str) or not spool_root.strip():
         raise ValueError("config requires 'spool_root'")
 
-    media_roots = raw.get("media_roots")
-    if not isinstance(media_roots, dict) or not media_roots:
-        raise ValueError("config requires a non-empty 'media_roots' object")
-    for key, value in media_roots.items():
-        if not isinstance(key, str) or not key or not isinstance(value, str) or not value:
-            raise ValueError("media_roots must map media_root strings to NAS paths")
+    raw_instances = raw.get("instances")
+    if not isinstance(raw_instances, dict) or not raw_instances:
+        if "media_roots" in raw:
+            raise ValueError(
+                "'media_roots' has been replaced by a per-instance 'instances' map; see "
+                "MEDIA_INDEX_MOVE_AGENT.md"
+            )
+        raise ValueError(
+            "config requires a non-empty 'instances' object mapping each spool instance name "
+            "(the spool subfolder / sensor 'spool_instance') to "
+            '{"media_root": ..., "nas_path": ...}'
+        )
+    instances = {}
+    for name, entry in raw_instances.items():
+        if not isinstance(name, str) or not INSTANCE_NAME_RE.match(name):
+            raise ValueError("invalid spool instance name in 'instances': %r" % (name,))
+        if not isinstance(entry, dict):
+            raise ValueError(
+                "instances[%r] must be an object with 'media_root' and 'nas_path'" % (name,)
+            )
+        unknown = sorted(str(key) for key in set(entry) - {"media_root", "nas_path"})
+        if unknown:
+            raise ValueError(
+                "instances[%r] has unknown keys: %s" % (name, ", ".join(unknown))
+            )
+        media_root = entry.get("media_root")
+        nas_path = entry.get("nas_path")
+        if (
+            not isinstance(media_root, str)
+            or not media_root.strip()
+            or not isinstance(nas_path, str)
+            or not nas_path.strip()
+        ):
+            raise ValueError(
+                "instances[%r] must have non-empty 'media_root' and 'nas_path' strings" % (name,)
+            )
+        instances[name] = {"media_root": media_root, "nas_path": nas_path}
 
     allowed = raw.get("allowed_extensions", DEFAULT_MEDIA_EXTENSIONS)
     if allowed is None:
@@ -192,7 +223,7 @@ def load_config(path):
 
     return {
         "spool_root": spool_root,
-        "media_roots": dict(media_roots),
+        "instances": instances,
         "allowed_extensions": allowed,
         "retention_days": float(retention_days),
         "log_file": log_file or None,
@@ -479,9 +510,13 @@ class MoveAgent:
 
     def __init__(self, config):
         self.spool_root = os.path.abspath(config["spool_root"])
-        self.media_roots = dict(
-            (key, os.path.abspath(value)) for key, value in config["media_roots"].items()
-        )
+        self.instances = {
+            name: {
+                "media_root": entry["media_root"],
+                "nas_path": os.path.abspath(entry["nas_path"]),
+            }
+            for name, entry in config["instances"].items()
+        }
         self.allowed_extensions = set(config.get("allowed_extensions", DEFAULT_MEDIA_EXTENSIONS))
         self.retention_days = float(config.get("retention_days", 30))
         self.state_dir = os.path.abspath(
@@ -822,6 +857,30 @@ class MoveAgent:
         except OSError:
             return False
 
+    def _resolve_instance_root(self, instance, request):
+        """Resolve (media_root, NAS root) for a request from its instance mapping.
+
+        Each spool instance folder is bound to one media root in the helper
+        config, so two Home Assistant installs that use the same HA-side path
+        (or a request in the wrong instance folder) can never be resolved to
+        the wrong NAS tree.
+        """
+        entry = self.instances.get(instance)
+        if entry is None:
+            raise RequestError(
+                "unknown_instance",
+                "spool instance %r is not in the helper's 'instances' config; map it to "
+                "the instance's media_root and NAS path" % (instance,),
+            )
+        media_root = request.get("media_root")
+        if media_root != entry["media_root"]:
+            raise RequestError(
+                "media_root_mismatch",
+                "instance %s is mapped to media_root %r but the request has %r"
+                % (instance, entry["media_root"], media_root),
+            )
+        return entry["media_root"], entry["nas_path"]
+
     def _handle_request(self, instance, dirs, journal_dir, request_id, stats):
         """Process a claimed request. Returns True once a durable result is published."""
         processing = dirs[PROCESSING]
@@ -840,13 +899,7 @@ class MoveAgent:
             if op not in MOVE_OPS and op != RATE_OP:
                 raise RequestError("unsupported_op", "unsupported op: %r" % (op,))
 
-            media_root = request.get("media_root")
-            if not isinstance(media_root, str) or media_root not in self.media_roots:
-                raise RequestError(
-                    "unsupported_media_root",
-                    "media_root not in helper config: %r" % (media_root,),
-                )
-            nas_root = self.media_roots[media_root]
+            media_root, nas_root = self._resolve_instance_root(instance, request)
             if not os.path.isdir(nas_root):
                 if self._has_journal(journal_dir, request_id):
                     # A journal may record a move that already happened: keep the
@@ -859,7 +912,9 @@ class MoveAgent:
                 raise RequestError("media_root_unavailable", nas_root)
 
             if op == RATE_OP:
-                return self._handle_rate_request(instance, dirs, request_id, request, stats)
+                return self._handle_rate_request(
+                    instance, dirs, request_id, request, nas_root, stats
+                )
 
             if op == "restore":
                 self._authorize_restore(journal_dir, request)
@@ -867,7 +922,7 @@ class MoveAgent:
             # The journal written before a move lets an interrupted run replay the
             # real outcome instead of losing it.
             journal_data = self._read_journal(journal_dir, request_id)
-            recovery = self._recover_from_journal(journal_data, request)
+            recovery = self._recover_from_journal(journal_data, request, nas_root)
             if recovery is not None:
                 status, detail = recovery
                 if status == "completed":
@@ -968,7 +1023,7 @@ class MoveAgent:
                 stats["failed"] += 1
             return published
 
-    def _handle_rate_request(self, instance, dirs, request_id, request, stats):
+    def _handle_rate_request(self, instance, dirs, request_id, request, nas_root, stats):
         """Apply an in-place EXIF/XMP rating and publish the outcome.
 
         Rate requests never move files and are idempotent, so no journal is
@@ -983,7 +1038,7 @@ class MoveAgent:
                 stats["cancelled"] += 1
                 LOG.info("Cancelled %s (rate) for %s", request_id, media_root)
             return published
-        src, rating = self._plan_rate(self.media_roots[media_root], media_root, request)
+        src, rating = self._plan_rate(nas_root, media_root, request)
         self._perform_rate(src, rating)
         published = self._publish(dirs, request_id, DONE, instance, RATE_OP, "completed")
         if published:
@@ -1167,14 +1222,15 @@ class MoveAgent:
         except OSError as err:
             LOG.warning("Could not remove exiftool temp file %s: %s", tmp_name, err)
 
-    def _recover_from_journal(self, journal, request):
+    def _recover_from_journal(self, journal, request, nas_root):
         """Return ("completed", dest_rel) / ("failed", code) for an interrupted
         previous attempt, or None when the move should be planned and executed.
 
         The journal is private helper state (outside the HA-writable spool) and
-        every path it mentions is re-validated against the mapped media root
-        before any file is touched; the source is only unlinked when the
-        destination is verified to be this source's published copy.
+        every path it mentions is re-validated against the NAS root resolved
+        from the instance mapping before any file is touched; the source is
+        only unlinked when the destination is verified to be this source's
+        published copy.
         """
         if not isinstance(journal, dict):
             return None
@@ -1184,15 +1240,15 @@ class MoveAgent:
         op = journal.get("op")
         dest_rel = journal.get("dest")
         src_rel = journal.get("path")
-        nas_root = self.media_roots.get(journal.get("media_root"))
         if (
             op not in ("junk", "edit", "restore")
             or not isinstance(dest_rel, str)
             or not isinstance(src_rel, str)
-            or not nas_root
         ):
             return None
         if request.get("op") != op or request.get("path") != src_rel:
+            return None
+        if journal.get("media_root") != request.get("media_root"):
             return None
         try:
             root_real = os.path.realpath(nas_root)
@@ -1844,6 +1900,14 @@ def main(argv=None):
     setup_logging(level, args.log_file or config.get("log_file"))
 
     agent = MoveAgent(config)
+    LOG.debug(
+        "Configured instances: %s",
+        "; ".join(
+            "%s -> %s (%s)"
+            % (name, entry["nas_path"], "present" if os.path.isdir(entry["nas_path"]) else "missing")
+            for name, entry in sorted(agent.instances.items())
+        ),
+    )
     lock = InstanceLock(agent.state_dir)
     loop_mode = args.loop or not args.once
     sleep_s = args.sleep if args.sleep is not None else config.get("poll_interval", 5)

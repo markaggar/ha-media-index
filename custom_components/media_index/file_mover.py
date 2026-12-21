@@ -349,7 +349,8 @@ class SpoolMover(FileMover):
     ) -> None:
         self._hass = hass
         # The raw configured root is what the sensor advertises as media_path and
-        # what the helper's media_roots map keys match, so send it verbatim.
+        # what the helper compares against the instance's mapped media_root, so
+        # send it verbatim.
         self._media_root = base_folder
         self._base_folder = base_folder.rstrip("/") or "/"
         self._spool_root = spool_root
