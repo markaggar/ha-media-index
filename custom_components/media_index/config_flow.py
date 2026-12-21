@@ -1,6 +1,7 @@
 """Config flow for Media Index integration."""
 import logging
 import os
+import time
 from typing import Any
 
 import voluptuous as vol
@@ -236,8 +237,23 @@ class MediaIndexOptionsFlow(config_entries.OptionsFlow):
         integration failed to load (e.g. the spool share is unavailable, which
         is exactly when the user needs to fix these options) the per-entry
         database is opened directly, so the check cannot deadlock the repair.
-        Returns None only when the database itself cannot be read.
+        The pending-timeout policy is applied to the cutoff: with no running
+        reconciler (failed setup) a request older than spool_pending_timeout_hours
+        stops counting, otherwise a decommissioned helper would block the change
+        for ever. Returns None only when the database itself cannot be read.
         """
+        timeout_hours = self.config_entry.options.get(
+            CONF_SPOOL_PENDING_TIMEOUT_HOURS,
+            self.config_entry.data.get(
+                CONF_SPOOL_PENDING_TIMEOUT_HOURS, DEFAULT_SPOOL_PENDING_TIMEOUT_HOURS
+            ),
+        )
+        try:
+            active_since = int(time.time() - float(timeout_hours) * 3600)
+        except (TypeError, ValueError):
+            active_since = int(
+                time.time() - float(DEFAULT_SPOOL_PENDING_TIMEOUT_HOURS) * 3600
+            )
         instance = self.hass.data.get(DOMAIN, {}).get(self.config_entry.entry_id) or {}
         cache_manager = instance.get("cache_manager")
         temporary = None
@@ -260,7 +276,7 @@ class MediaIndexOptionsFlow(config_entries.OptionsFlow):
                 return None
             cache_manager = temporary
         try:
-            return await cache_manager.count_outstanding_moves()
+            return await cache_manager.count_outstanding_moves(active_since=active_since)
         except Exception as err:  # noqa: BLE001 - reported on the form
             _LOGGER.warning("Could not check outstanding moves: %s", err)
             return None
@@ -329,6 +345,22 @@ class MediaIndexOptionsFlow(config_entries.OptionsFlow):
                             "Spool folder validation failed for %s: %s", spool_folder, err
                         )
                         errors[CONF_SPOOL_FOLDER] = "spool_folder_not_writable"
+
+            if not errors and backend_changed:
+                # Re-check under the instance's operation lock: a service that was
+                # publishing to the old spool while the folder was validated would
+                # otherwise leave its request stranded after the reload.
+                instance = (
+                    self.hass.data.get(DOMAIN, {}).get(self.config_entry.entry_id) or {}
+                )
+                lock = getattr(instance.get("mover"), "operation_lock", None)
+                if lock is not None:
+                    async with lock:
+                        outstanding = await self._count_outstanding_moves()
+                    if outstanding is None:
+                        errors[field] = "move_status_unavailable"
+                    elif outstanding:
+                        errors[field] = "move_settings_busy"
 
             if not errors:
                 # Update config entry options

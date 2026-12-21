@@ -44,6 +44,7 @@ cannot alter them (in this deployment: `/volume1/photo/scripts/`).
 <state_dir>/                     # private helper state (see state_dir below), NOT on the spool share
   agent.lock                     # single-instance lock (kept out of the HA-writable share)
   <instance>/<id>.journal        # destination/state journal written before the move, mode 0600
+  <instance>/origins.json        # quarantine ledger: quarantined path -> original path, mode 0600
 ```
 
 Helper-created spool folders get mode `0775` and results `0644` explicitly (not filtered by umask)
@@ -141,8 +142,10 @@ permission/config errors, then enable the task.
    - `junk`: to `<root>/_Junk/<name>` (collision → `_1`, `_2`, …; never overwrites)
    - `edit`: to `<root>/_Edit/<name>` (overwrites existing regular file; symlink/dir rejected)
    - `restore`: from `_Junk`/`_Edit` back to `restore_target` (parent dirs created; destination must not exist)
+
+   A collision-stepped destination is written to the journal *before* it is published, so an interruption can never make recovery credit an unrelated file at the old name. Restores are pinned: every junk/edit move records `quarantined path → original path` in the private origin ledger (`<state_dir>/<instance>/origins.json`, outside the HA-writable share), and a restore whose `restore_target` differs from the recorded origin fails with `restore_target_mismatch` — a compromised Home Assistant cannot rename a photo by queueing a junk move and a restore to an arbitrary path. Files quarantined before the ledger existed have no entry and are restored with a warning.
 6. Marks the journal `moved`, writes the result atomically into `<instance>/done/` (`completed`/`cancelled`) or `<instance>/failed/` with an error code (`not_found`, `dest_exists`, `path_outside_root`, `symlink_rejected`, `unsupported_media_root`, `unsupported_version`, `instance_mismatch`, `invalid_path`, `already_quarantined`, `unsupported_extension`, `move_failed`, …), and only then removes the request and journal. Results are published world-readable (`0644`) so a separate Home Assistant account can read them; journals stay `0600`.
-7. If a run is interrupted after the move but before the result is published, the next pass replays the outcome from the journal (state `moved` → `completed`, including for `edit` so a newer file that reappeared at the source cannot overwrite the published `_Edit` copy; state `executing` → re-validate the paths, check source/destination, and only unlink the source when the destination is verifiably this source's published copy — the same inode, or identical contents compared byte for byte). If the destination was published but the source could not be removed, the request and journal are kept so the next pass finishes it instead of reporting a failure. A request whose result could not be written is kept for retry.
+7. If a run is interrupted after the move but before the result is published, the next pass replays the outcome from the journal (state `moved` → `completed`, including for `edit` so a newer file that reappeared at the source cannot overwrite the published `_Edit` copy; state `executing` → re-validate the paths, check source/destination, and only unlink the source when the destination is verifiably this source's published copy — the same inode, or identical contents compared byte for byte). If the destination was published but the source could not be removed, the request and journal are kept so the next pass finishes it instead of reporting a failure. A request whose media root is temporarily unavailable is deferred (not failed) while it still has a journal, so a recorded move is replayed once the volume returns. A request whose result could not be written is kept for retry. Retention pruning never deletes a journal whose request is still in `processing/`; journals are otherwise removed as soon as their request finishes or is gone.
 8. Updates `_state/heartbeat.json` (including `ops` and `exiftool_version`); requests left in `processing/` by an interrupted run are recovered on the next pass.
 
 ### Rating writes (`rate`)
@@ -156,6 +159,7 @@ Favourites are stored in the database immediately by Home Assistant; the file's 
 - After writing, the helper reads the tags back (`exiftool -j -G0 -EXIF:Rating -XMP:Rating`) and only reports `completed` when both equal the requested value.
 - No journal is written: a rating write moves nothing and repeating it is idempotent.
 - Failure codes: `invalid_rating`, `unsupported_rating_type` (extension not in `rating_extensions`), `not_found`, `already_quarantined`, `rating_tool_unavailable` (no ExifTool), `rating_tool_timeout`, `rating_write_failed`, `rating_verify_failed`.
+- Restore failure codes include `restore_target_mismatch` (the target is not the recorded origin of the quarantined file).
 - The heartbeat advertises `"ops": ["junk", "edit", "restore", "rate"]` (and `exiftool_version`) only when ExifTool is usable; Media Index queues no `rate` requests against a helper that does not list it.
 
 ### Installing ExifTool on Synology
@@ -209,3 +213,4 @@ HA-writable spool share in `state_dir`; a journal planted in `processing/` is ig
 | Favourite not persisted to the file — `mark_favorite` returns `exif_update: "unavailable"` | The helper's heartbeat has no `rate` in `ops`: ExifTool is missing or `exiftool` in the config does not point at an executable file. Run `<exiftool> -ver` as the helper user, fix the config and wait for the next pass. |
 | `rating_write_failed` in `failed/` | The helper user cannot write the JPEG file or its folder (ExifTool creates a sibling temp file), or the file's EXIF block is corrupt enough that ExifTool refuses to rewrite it (ExifTool exits 1, e.g. `Error reading OtherImageStart data in IFD0`). The favourite is still recorded in the database; nothing else is affected. |
 | `unsupported_rating_type` in `failed/` | Only `rating_extensions` (default `.jpg`, `.jpeg`) can be rated, matching direct mode. |
+| `restore_target_mismatch` in `failed/` | The restore asked for a different location than the one the file was quarantined from. Restore to the original path (from the Media Index move history) or move the file manually. |

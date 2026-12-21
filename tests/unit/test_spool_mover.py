@@ -3,6 +3,7 @@
 import importlib.util
 import json
 import os
+import stat
 import sys
 
 import pytest
@@ -137,6 +138,20 @@ class TestRatingRequests:
 
 
 class TestEnqueue:
+    async def test_request_file_readable_under_umask_077(self, env, mover):
+        if os.name == "nt":
+            pytest.skip("POSIX permission bits only")
+        base, spool = env
+        src = _write(base / "img.jpg")
+        old = os.umask(0o077)
+        try:
+            result = await mover.move(MoveRequest(op=MoveOp.JUNK, source_path=str(src)))
+        finally:
+            os.umask(old)
+        assert result.status == STATUS_QUEUED
+        request = spool / INSTANCE / "inbox" / (result.request_id + ".json")
+        assert stat.S_IMODE(request.stat().st_mode) == 0o644
+
     async def test_junk_returns_queued_and_writes_request(self, env, mover):
         base, spool = env
         src = _write(base / "2024" / "img001.jpg")

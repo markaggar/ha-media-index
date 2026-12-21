@@ -507,6 +507,47 @@ class TestRestore:
         env["agent"].run_once()
         assert _result(env, _rid(), "failed")["error"] == "not_quarantined"
 
+    def test_restore_is_pinned_to_recorded_origin(self, env):
+        media = env["media"]
+        _write_media(media / "2024" / "img.jpg")
+        _enqueue(env, _request_payload(_rid("a"), "junk", "2024/img.jpg"))
+        stats = env["agent"].run_once()
+        assert stats["completed"] == 1
+
+        # A restore to any other unused path is refused
+        rid2 = _rid("b")
+        _enqueue(
+            env,
+            _request_payload(rid2, "restore", "_Junk/img.jpg", restore_target="Other/renamed.jpg"),
+        )
+        stats2 = env["agent"].run_once()
+        assert stats2["failed"] == 1
+        assert _result(env, rid2, "failed")["error"] == "restore_target_mismatch"
+        assert (media / "_Junk" / "img.jpg").exists()
+
+        # Restoring to the recorded origin succeeds
+        rid3 = _rid("c")
+        _enqueue(
+            env,
+            _request_payload(rid3, "restore", "_Junk/img.jpg", restore_target="2024/img.jpg"),
+        )
+        env["agent"].run_once()
+        assert _result(env, rid3)["status"] == "completed"
+        assert (media / "2024" / "img.jpg").read_text() == "data"
+
+    def test_restore_without_recorded_origin_is_legacy_allowed(self, env):
+        media = env["media"]
+        _write_media(media / "_Junk" / "old.jpg")
+        _enqueue(
+            env,
+            _request_payload(_rid("d"), "restore", "_Junk/old.jpg", restore_target="new/old.jpg"),
+        )
+
+        stats = env["agent"].run_once()
+
+        assert stats["completed"] == 1
+        assert (media / "new" / "old.jpg").exists()
+
     def test_restore_target_inside_quarantine_rejected(self, env):
         media = env["media"]
         _write_media(media / "_Junk" / "img.jpg")
@@ -935,8 +976,6 @@ class TestDestinationRaces:
         assert quarantined.read_text() == "quarantined"
 
     def test_published_move_with_stuck_source_is_retried_not_failed(self, env, monkeypatch):
-        """When the destination is published but the source cannot be removed the
-        request and journal stay for the next pass instead of being failed."""
         media = env["media"]
         rid = _rid("9")
         src = _write_media(media / "img.jpg", "data")
@@ -966,6 +1005,83 @@ class TestDestinationRaces:
         assert second["completed"] == 1
         assert _result(env, rid)["dest_path"] == "_Junk/img.jpg"
         assert (media / "_Junk" / "img.jpg").read_text() == "data"
+        assert not src.exists()
+
+    def test_collision_stepped_destination_is_journaled_before_publish(self, env, monkeypatch):
+        media = env["media"]
+        rid = _rid("b")
+        _write_media(media / "img.jpg", "ours")
+        _write_media(media / "_Junk" / "img.jpg", "theirs")
+        agent = env["agent"]
+        real_plan = agent._plan
+
+        def racing_plan(op, nas_root, media_root, request):
+            planned = real_plan(op, nas_root, media_root, request)
+            _write_media(media / "_Junk" / "img.jpg", "theirs")
+            return planned
+
+        def stop_publish(src, dest):
+            raise _agent_mod.RequestError("move_failed", "stop before publish", retry=True)
+
+        monkeypatch.setattr(agent, "_plan", racing_plan)
+        monkeypatch.setattr(agent, "_publish_exclusive", stop_publish)
+        _enqueue(env, _request_payload(rid, "junk", "img.jpg"))
+
+        agent.run_once()
+
+        journal = json.loads((env["state_dir"] / f"{rid}.journal").read_text())
+        assert journal["dest"] == "_Junk/img_1.jpg"
+        assert (media / "_Junk" / "img.jpg").read_text() == "theirs"
+
+    def test_unavailable_media_root_with_journal_is_deferred(self, env, tmp_path):
+        media = env["media"]
+        rid = _rid("c")
+        _write_media(media / "_Junk" / "img.jpg", "moved")
+        _enqueue(env, _request_payload(rid, "junk", "img.jpg"), subdir="processing")
+        _journal(env, rid, "moved", "junk", "img.jpg", "_Junk/img.jpg")
+
+        gone = tmp_path / "media_gone"
+        media.rename(gone)
+        try:
+            stats = env["agent"].run_once()
+        finally:
+            gone.rename(media)
+        # The journal may record a completed move: keep the request for replay
+        assert stats["completed"] == 0 and stats["failed"] == 0
+        assert (env["instance_dir"] / "processing" / f"{rid}.json").exists()
+        assert (env["state_dir"] / f"{rid}.journal").exists()
+
+        stats2 = env["agent"].run_once()
+        assert stats2["completed"] == 1
+        assert _result(env, rid)["dest_path"] == "_Junk/img.jpg"
+
+    def test_recovery_unlink_failure_is_retryable(self, env, monkeypatch):
+        media = env["media"]
+        rid = _rid("d")
+        src = _write_media(media / "img.jpg", "same")
+        _write_media(media / "_Junk" / "img.jpg", "same")
+        _enqueue(env, _request_payload(rid, "junk", "img.jpg"), subdir="processing")
+        _journal(env, rid, "executing", "junk", "img.jpg", "_Junk/img.jpg")
+        real_unlink = os.unlink
+        state = {"failed": False}
+
+        def flaky_unlink(path, *args, **kwargs):
+            if not state["failed"] and str(path) == str(src):
+                state["failed"] = True
+                raise OSError(errno.EACCES, "busy", str(path))
+            return real_unlink(path, *args, **kwargs)
+
+        monkeypatch.setattr(_agent_mod.os, "unlink", flaky_unlink)
+        agent = env["agent"]
+
+        first = agent.run_once()
+        assert first["completed"] == 0 and first["failed"] == 0
+        assert (env["instance_dir"] / "processing" / f"{rid}.json").exists()
+        assert (env["state_dir"] / f"{rid}.journal").exists()
+
+        monkeypatch.setattr(_agent_mod.os, "unlink", real_unlink)
+        second = agent.run_once()
+        assert second["completed"] == 1
         assert not src.exists()
 
 
@@ -1084,6 +1200,28 @@ class TestSpoolConfinement:
 
         assert stats["processed"] == 0
         assert list(env["state_dir"].glob("*.journal")) == []
+
+    def test_age_pruning_keeps_journal_of_request_in_processing(self, env):
+        """Retention must not delete recovery state for a request still in flight."""
+        rid = _rid("e")
+        _write_media(env["media"] / "img.jpg", "data")
+        journal = _journal(env, rid, "moved", "junk", "img.jpg", "_Junk/img.jpg")
+        old = time.time() - 90 * 86400
+        os.utime(journal, (old, old))
+        # The request is still queued in processing, so the journal is live state
+        (env["instance_dir"] / "processing").mkdir(parents=True, exist_ok=True)
+        (env["instance_dir"] / "processing" / f"{rid}.json").write_text(
+            json.dumps(_request_payload(rid, "junk", "img.jpg")), encoding="utf-8"
+        )
+        # A media root outage makes the pass defer the request without publishing
+        missing = env["media"].parent / "media_gone"
+        env["media"].rename(missing)
+        try:
+            env["agent"].run_once()
+        finally:
+            missing.rename(env["media"])
+
+        assert journal.exists()
 
 
 # ─── non-blocking open / lock failure handling / journal privacy ─────────────

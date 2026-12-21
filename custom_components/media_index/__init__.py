@@ -1248,19 +1248,29 @@ async def _queue_spool_rating(
         )
         return response
 
-    for pending in await cache_manager.find_pending_rate_requests(file_path):
-        await mover.cancel(pending["request_id"])
-    request = MoveRequest(
-        op=MoveOp.RATE, source_path=file_path, request_id=uuid.uuid4().hex, rating=rating
-    )
-    await cache_manager.record_file_move(
-        original_path=file_path,
-        new_path=file_path,
-        reason="rate",
-        request_id=request.request_id,
-        status=MOVE_STATUS_PENDING,
-    )
-    result = await mover.move(request)
+    # The supersede -> record -> publish sequence (and reconciliation) runs under
+    # the mover's operation lock so concurrent mark_favorite calls cannot both
+    # read an empty pending list and leave two live requests that the helper may
+    # apply in either order.
+    async with mover.operation_lock:
+        for pending in await cache_manager.find_pending_rate_requests(file_path):
+            if not await mover.cancel(pending["request_id"]):
+                _LOGGER.warning(
+                    "Could not cancel superseded rating request %s for %s",
+                    pending["request_id"], file_path,
+                )
+        request = MoveRequest(
+            op=MoveOp.RATE, source_path=file_path, request_id=uuid.uuid4().hex, rating=rating
+        )
+        await cache_manager.record_file_move(
+            original_path=file_path,
+            new_path=file_path,
+            reason="rate",
+            request_id=request.request_id,
+            status=MOVE_STATUS_PENDING,
+            rating=rating,
+        )
+        result = await mover.move(request)
     if result.status == STATUS_QUEUED:
         response["exif_update"] = "queued"
         response["request_id"] = request.request_id
@@ -1734,27 +1744,37 @@ def _register_services(hass: HomeAssistant):
             expected_dest = await mover.expected_destination(request)
             snapshot = await cache_manager.get_file_snapshot(file_path)
             snapshot_json = json.dumps(snapshot) if snapshot else None
-            await cache_manager.record_file_move(
-                original_path=file_path,
-                new_path=expected_dest,
-                reason=op.value,
-                request_id=request.request_id,
-                status=MOVE_STATUS_PENDING,
-                snapshot_json=snapshot_json,
-            )
-            try:
-                # Remove from database (excluded from queries immediately; a
-                # concurrent scan cannot re-insert it while the row is pending)
-                await cache_manager.delete_file(file_path)
-            except Exception:
-                await cache_manager.update_move_status(
-                    MOVE_STATUS_FAILED,
+            # Serialise the whole reserve -> DB delete -> publish sequence with
+            # reconciliation and cancellation: no poll may republish the row
+            # while the service is still publishing it, and a second delete/edit
+            # of the same path (still on disk until the helper runs) is rejected
+            # instead of queueing a second request without the snapshot.
+            async with mover.operation_lock:
+                reserved = await cache_manager.record_reserved_move(
+                    original_path=file_path,
+                    new_path=expected_dest,
+                    reason=op.value,
                     request_id=request.request_id,
-                    error="index_update_failed",
-                    settled=True,
+                    snapshot_json=snapshot_json,
                 )
-                raise
-            result = await mover.move(request)
+                if not reserved:
+                    return {
+                        "status": "error",
+                        "error": "A move for this file is already queued",
+                    }
+                try:
+                    # Remove from database (excluded from queries immediately; a
+                    # concurrent scan cannot re-insert it while the row is pending)
+                    await cache_manager.delete_file(file_path)
+                except Exception:
+                    await cache_manager.update_move_status(
+                        MOVE_STATUS_FAILED,
+                        request_id=request.request_id,
+                        error="index_update_failed",
+                        settled=True,
+                    )
+                    raise
+                result = await mover.move(request)
             if result.status == STATUS_QUEUED:
                 return {
                     "status": "queued",

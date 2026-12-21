@@ -359,6 +359,10 @@ class SpoolMover(FileMover):
         self._max_pending = max_pending
         # Serialises admission (pending count + request write) across concurrent calls
         self._admission_lock = asyncio.Lock()
+        # Serialises whole operations (reserve -> DB delete -> publish, rating
+        # supersede -> record -> publish, reconciliation, options re-check) so a
+        # request can never be observed half-recorded or half-published.
+        self.operation_lock = asyncio.Lock()
 
     def _to_relative(self, absolute_path: str) -> str:
         """Convert an HA absolute path under base_folder to a relative POSIX path."""
@@ -560,6 +564,12 @@ class SpoolMover(FileMover):
             json.dump(payload, fh, separators=(",", ":"))
             fh.flush()
             os.fsync(fh.fileno())
+        # Request files inherit the HA process umask; a separate helper account
+        # must be able to read them, so set a shared-readable mode explicitly.
+        try:
+            os.chmod(tmp, 0o644)
+        except OSError:
+            pass
         os.replace(tmp, final)
 
     def _write_cancel_marker(self, request_id: str) -> None:
@@ -569,3 +579,7 @@ class SpoolMover(FileMover):
             datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             encoding="utf-8",
         )
+        try:
+            os.chmod(marker, 0o644)
+        except OSError:
+            pass

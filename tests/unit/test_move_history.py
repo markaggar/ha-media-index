@@ -3,6 +3,7 @@
 import importlib.util
 import os
 import sqlite3
+import time
 
 import pytest
 import pytest_asyncio
@@ -497,6 +498,20 @@ class TestSnapshotAndClaims:
         await cache.update_move_status(
             MOVE_STATUS_COMPLETED, request_id="d" * 32, settled=True
         )
+        # A timed-out rate request is still unsettled and may still run in the
+        # spool, so it is offered for superseding too
+        await cache.record_file_move(
+            "/media/a.jpg", "/media/a.jpg", "rate", request_id="f" * 32,
+            status=MOVE_STATUS_PENDING,
+        )
+        await cache.update_move_status(
+            MOVE_STATUS_FAILED, request_id="f" * 32, error="helper_timeout"
+        )
+        await cache.record_file_move(
+            "/media/a.jpg", "/media/a.jpg", "rate", request_id="9" * 32,
+            status=MOVE_STATUS_PENDING,
+        )
+        await cache.mark_move_settled(request_id="9" * 32)
         # Junk rows for the same path are not rate rows
         await cache.record_file_move(
             "/media/a.jpg", "/media/_Junk/a.jpg", "junk", request_id="e" * 32,
@@ -505,4 +520,49 @@ class TestSnapshotAndClaims:
 
         pending = await cache.find_pending_rate_requests("/media/a.jpg")
 
-        assert [row["request_id"] for row in pending] == [first, second]
+        assert [row["request_id"] for row in pending] == [first, second, "f" * 32]
+
+    async def test_record_reserved_move_rejects_second_pending_move(self, cache):
+        rid1, rid2 = "b1" * 16, "b2" * 16
+        assert await cache.record_reserved_move("/media/a.jpg", "/media/x/a.jpg", "junk", rid1)
+        # The source is still on disk until the helper runs: a second request for
+        # the same path must not be queued
+        assert not await cache.record_reserved_move("/media/a.jpg", "/media/y/a.jpg", "edit", rid2)
+        # A different path is unaffected
+        assert await cache.record_reserved_move("/media/b.jpg", "/media/x/b.jpg", "junk", rid2)
+        # Once the first move failed, a retry is allowed
+        await cache.update_move_status(MOVE_STATUS_FAILED, request_id=rid1, settled=True)
+        assert await cache.record_reserved_move("/media/a.jpg", "/media/x/a.jpg", "junk", "b3" * 16)
+
+    async def test_has_pending_move_includes_in_flight_restore(self, cache):
+        source_id = await _insert(cache, "/media/a.jpg", "/media/_Junk/a.jpg", "junk", "restore_pending")
+        await cache.record_file_move(
+            "/media/a.jpg", "/media/a.jpg", "restore", request_id="b4" * 16,
+            status=MOVE_STATUS_RESTORE_PENDING, source_move_id=source_id,
+        )
+        assert await cache.has_pending_move("/media/a.jpg") is True
+        assert "/media/a.jpg" in await cache.get_pending_move_paths()
+
+    async def test_outstanding_moves_cutoff_for_unloaded_entry(self, cache):
+        rid = "b5" * 16
+        await cache.record_file_move(
+            "/media/a.jpg", "/media/_Junk/a.jpg", "junk", request_id=rid, status=MOVE_STATUS_PENDING
+        )
+        old = int(time.time()) - 48 * 3600
+        await cache._db.execute(
+            "UPDATE move_history SET updated_at = ?, moved_at = ? WHERE request_id = ?",
+            (old, old, rid),
+        )
+        await cache._db.commit()
+        assert await cache.count_outstanding_moves() == 1
+        cutoff = int(time.time() - 24 * 3600)
+        assert await cache.count_outstanding_moves(active_since=cutoff) == 0
+
+    async def test_pending_requests_include_rate_with_rating(self, cache):
+        await cache.record_file_move(
+            "/media/a.jpg", "/media/a.jpg", "rate", request_id="b6" * 16,
+            status=MOVE_STATUS_PENDING, rating=5,
+        )
+        pending = await cache.get_pending_requests()
+        assert [p["move_reason"] for p in pending] == ["rate"]
+        assert pending[0]["rating"] == 5

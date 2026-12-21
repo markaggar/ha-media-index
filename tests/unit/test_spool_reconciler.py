@@ -23,13 +23,21 @@ class _FakeHass:
 
 
 class _FakeScanner:
-    def __init__(self):
+    def __init__(self, cache=None, promote_favorite=False):
         self.scanned = []
         self.forced = []
+        self.cache = cache
+        self.promote_favorite = promote_favorite
+        self.pending_at_scan = []
 
     async def scan_file(self, file_path, force=False):
         self.scanned.append(file_path)
         self.forced.append((file_path, force))
+        if self.cache is not None:
+            self.pending_at_scan.append(await self.cache.has_pending_move(file_path))
+        if self.promote_favorite and self.cache is not None:
+            # Simulates a stale 5-star file tag that scan_file would favourite
+            await self.cache.update_favorite(file_path, True)
         return True
 
 
@@ -846,6 +854,8 @@ class TestReinstateAndRepublish:
         base, spool, cache, scanner = env["base"], env["spool"], env["cache"], env["scanner"]
         rid = "aa" * 16
         original = str(base / "img.jpg")
+        # The library root is populated by other photos, so absence is definitive
+        _touch_file(base / "other.jpg")
         await cache.add_file(_file_data(original))
         await cache.update_favorite(original, True)
         snapshot = await cache.get_file_snapshot(original)
@@ -930,6 +940,118 @@ class TestReinstateAndRepublish:
         await env["reconciler"].reconcile_once()
         assert _inbox_requests(spool) == [rid + ".json"]
 
+    async def test_rate_completion_does_not_override_newer_db_favorite(self, env):
+        base, spool, cache = env["base"], env["spool"], env["cache"]
+        rid = "b7" * 16
+        original = str(base / "img.jpg")
+        _touch_file(base / "img.jpg")
+        await cache.add_file(_file_data(original))
+        # User unfavourited after the older rating request was queued
+        await cache.update_favorite(original, False)
+        scanner = _FakeScanner(cache=cache, promote_favorite=True)
+        env["reconciler"]._scanner = scanner
+        await cache.record_file_move(
+            original, original, "rate", request_id=rid, status="pending"
+        )
+        _write_result(spool, "done", rid, "rate", "completed")
+
+        await env["reconciler"].reconcile_once()
+
+        row = await cache.get_file_by_path(original)
+        assert row["is_favorited"] == 0
+        assert scanner.scanned == [original]
+
+    async def test_reinstatement_preserves_db_favorite_against_stale_tag(self, env):
+        base, spool, cache = env["base"], env["spool"], env["cache"]
+        rid = "b8" * 16
+        original = str(base / "img.jpg")
+        _touch_file(base / "img.jpg")
+        await cache.add_file(_file_data(original))
+        snapshot = await cache.get_file_snapshot(original)
+        await cache.record_file_move(
+            original, str(base / "_Junk" / "img.jpg"), "junk",
+            request_id=rid, status="pending", snapshot_json=json.dumps(snapshot),
+        )
+        await cache.delete_file(original)
+        env["reconciler"]._scanner = _FakeScanner(cache=cache, promote_favorite=True)
+        _write_result(spool, "failed", rid, "junk", "failed", error="move_failed")
+
+        await env["reconciler"].reconcile_once()
+
+        row = await cache.get_file_by_path(original)
+        assert row is not None and row["is_favorited"] == 0
+
+    async def test_restore_rescan_runs_after_releasing_reservation(self, env):
+        base, spool, cache = env["base"], env["spool"], env["cache"]
+        original = str(base / "img.jpg")
+        junk = base / "_Junk" / "img.jpg"
+        _touch_file(junk, "quarantined")
+        source_id = await _insert_move(
+            cache, original, str(junk), "junk", "restore_pending"
+        )
+        restore_rid = "b9" * 16
+        await cache.record_file_move(
+            original, original, "restore", request_id=restore_rid,
+            status="restore_pending", source_move_id=source_id,
+        )
+        scanner = _FakeScanner(cache=cache)
+        env["reconciler"]._scanner = scanner
+        _touch_file(base / "img.jpg")
+        _write_result(spool, "done", restore_rid, "restore", "completed", dest_path="img.jpg")
+
+        await env["reconciler"].reconcile_once()
+
+        assert scanner.scanned == [original]
+        # The in-flight restore must not reserve the path during the rescan
+        assert scanner.pending_at_scan == [False]
+
+    async def test_republish_skips_when_spool_cannot_be_inspected(self, env):
+        base, spool, spool_root, cache = (
+            env["base"], env["spool"], env["spool_root"], env["cache"]
+        )
+        rid = "ba" * 16
+        _touch_file(base / "img.jpg")
+        await cache.record_file_move(
+            str(base / "img.jpg"), str(base / "_Junk" / "img.jpg"), "junk",
+            request_id=rid, status="pending",
+        )
+        (spool_root / "_state" / "heartbeat.json").unlink()
+
+        await env["reconciler"].reconcile_once()
+
+        row = await _row(env, rid)
+        assert row["status"] == "pending"
+        assert row["settled"] == 0
+        assert _inbox_requests(spool) == []
+
+    async def test_failed_reinstatement_is_retried_independently(self, env):
+        base, cache = env["base"], env["cache"]
+        rid = "bb" * 16
+        original = str(base / "img.jpg")
+        _touch_file(base / "img.jpg")
+        await cache.add_file(_file_data(original))
+        await cache.update_favorite(original, True)
+        snapshot = await cache.get_file_snapshot(original)
+        await cache.record_file_move(
+            original, str(base / "_Junk" / "img.jpg"), "junk",
+            request_id=rid, status="failed", error="helper_timeout",
+            snapshot_json=json.dumps(snapshot),
+        )
+        await cache.delete_file(original)
+        old = int(time.time()) - 600
+        await cache._db.execute(
+            "UPDATE move_history SET updated_at = ?, moved_at = ? WHERE request_id = ?",
+            (old, old, rid),
+        )
+        await cache._db.commit()
+
+        await env["reconciler"].reconcile_once()
+
+        row = await _row(env, rid)
+        assert row["restored"] == 1
+        restored = await cache.get_file_by_path(original)
+        assert restored is not None and restored["is_favorited"] == 1
+
     async def test_interrupted_inverse_restore_handoff_is_resumed(self, env):
         base, spool, cache = env["base"], env["spool"], env["cache"]
         rid = "ae" * 16
@@ -959,9 +1081,10 @@ class TestReinstateAndRepublish:
         assert (spool / "done" / f"{rid}.json").exists()
         assert _inbox_requests(spool) == []
 
-        stats = await env["reconciler"].reconcile_once()
+        await env["reconciler"].reconcile_once()
 
-        assert stats["inverse_restores"] == 1
+        # The recorded restore request is republished (once) and the original
+        # completion is settled; no duplicate request is sent.
         inbox = _inbox_requests(spool)
         assert len(inbox) == 1
         payload = json.loads((spool / "inbox" / inbox[0]).read_text())
@@ -969,6 +1092,7 @@ class TestReinstateAndRepublish:
         row = await _row(env, rid)
         assert row["status"] == "restore_pending"
         assert row["settled"] == 1
+        assert not (spool / "done" / f"{rid}.json").exists()
 
 
 class TestSnapshotReinstateAndRateResults:

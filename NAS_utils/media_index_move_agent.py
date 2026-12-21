@@ -69,6 +69,7 @@ HEX_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 INSTANCE_NAME_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 RESULT_NAME_RE = re.compile(r"^[0-9a-f]{32}\.(?:json|cancel)$")
 JOURNAL_SUFFIX = ".journal"
+ORIGINS_FILE = "origins.json"
 DEFAULT_STATE_DIR_NAME = "media_index_move_agent_state"
 
 _O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
@@ -847,19 +848,36 @@ class MoveAgent:
                 )
             nas_root = self.media_roots[media_root]
             if not os.path.isdir(nas_root):
+                if self._has_journal(journal_dir, request_id):
+                    # A journal may record a move that already happened: keep the
+                    # request so the next pass can replay it once the volume is back.
+                    LOG.warning(
+                        "Media root %s unavailable; deferring %s for journal recovery",
+                        nas_root, request_id,
+                    )
+                    return False
                 raise RequestError("media_root_unavailable", nas_root)
 
             if op == RATE_OP:
                 return self._handle_rate_request(instance, dirs, request_id, request, stats)
 
+            if op == "restore":
+                self._authorize_restore(journal_dir, request)
+
             # The journal written before a move lets an interrupted run replay the
             # real outcome instead of losing it.
-            recovery = self._recover_from_journal(
-                self._read_journal(journal_dir, request_id), request
-            )
+            journal_data = self._read_journal(journal_dir, request_id)
+            recovery = self._recover_from_journal(journal_data, request)
             if recovery is not None:
                 status, detail = recovery
                 if status == "completed":
+                    if op in ("junk", "edit"):
+                        self._record_origin(journal_dir, request.get("path"), detail)
+                    else:
+                        self._forget_origin(
+                            journal_dir,
+                            (journal_data or {}).get("path") or request.get("path"),
+                        )
                     published = self._publish(
                         dirs, request_id, DONE, instance, op, "completed", dest_path=detail
                     )
@@ -888,6 +906,7 @@ class MoveAgent:
                 return published
 
             src, dest, dest_rel = self._plan(op, nas_root, media_root, request)
+            root_real = os.path.realpath(nas_root)
             journal = {
                 "version": 1,
                 "request_id": request_id,
@@ -900,13 +919,23 @@ class MoveAgent:
             }
             # Journal is durable (file + directory fsynced) before the move starts.
             journal_dir.write_json(request_id + JOURNAL_SUFFIX, journal, mode=0o600)
-            final_dest = self._perform(op, src, dest)
-            if final_dest != dest:
-                # A _Junk name was taken between planning and publishing
-                dest_rel = os.path.relpath(final_dest, os.path.realpath(nas_root)).replace(
-                    os.sep, "/"
-                )
-                journal["dest"] = dest_rel
+
+            def _journal_dest(chosen):
+                # A collision can step the destination to a new suffix; record it
+                # before publishing so recovery can never credit an unrelated file
+                # at the old destination.
+                rel = os.path.relpath(chosen, root_real).replace(os.sep, "/")
+                if rel != journal["dest"]:
+                    journal["dest"] = rel
+                    journal["updated_at"] = utc_now()
+                    journal_dir.write_json(request_id + JOURNAL_SUFFIX, journal, mode=0o600)
+
+            self._perform(op, src, dest, journal_dest=_journal_dest)
+            dest_rel = journal["dest"]
+            if op in ("junk", "edit"):
+                self._record_origin(journal_dir, request.get("path"), dest_rel)
+            else:
+                self._forget_origin(journal_dir, request.get("path"))
             journal["state"] = "moved"
             journal["updated_at"] = utc_now()
             journal_dir.write_json(request_id + JOURNAL_SUFFIX, journal, mode=0o600)
@@ -994,6 +1023,66 @@ class MoveAgent:
             if _is_within(real_path, os.path.realpath(os.path.join(root_real, name))):
                 return True
         return False
+
+    # ─── origin ledger (private state, authorises restores) ──────────────────
+
+    def _load_origins(self, journal_dir):
+        """Map quarantined relative path -> original relative path."""
+        try:
+            with journal_dir.open_regular(ORIGINS_FILE) as handle:
+                data = json.loads(handle.read().decode("utf-8"))
+        except (OSError, ValueError):
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    def _save_origins(self, journal_dir, origins):
+        journal_dir.write_json(ORIGINS_FILE, origins, mode=0o600)
+
+    def _record_origin(self, journal_dir, src_rel, dest_rel):
+        if not isinstance(src_rel, str) or not isinstance(dest_rel, str):
+            return
+        origins = self._load_origins(journal_dir)
+        if origins.get(dest_rel) == src_rel:
+            return
+        origins[dest_rel] = src_rel
+        try:
+            self._save_origins(journal_dir, origins)
+        except OSError as err:
+            LOG.warning("Could not record origin of %s: %s", dest_rel, err)
+
+    def _forget_origin(self, journal_dir, quarantined_rel):
+        if not isinstance(quarantined_rel, str):
+            return
+        origins = self._load_origins(journal_dir)
+        if origins.pop(quarantined_rel, None) is None:
+            return
+        try:
+            self._save_origins(journal_dir, origins)
+        except OSError as err:
+            LOG.warning("Could not clear origin of %s: %s", quarantined_rel, err)
+
+    def _authorize_restore(self, journal_dir, request):
+        """Pin a restore to the location the helper quarantined the file from.
+
+        The origin ledger lives in private helper state (outside the HA-writable
+        spool share), so a compromised Home Assistant cannot rename a photo by
+        queueing a junk move followed by a restore to an arbitrary unused path.
+        Files quarantined before the ledger existed have no entry and are allowed
+        with a warning.
+        """
+        src_rel = request.get("path")
+        target = request.get("restore_target")
+        origins = self._load_origins(journal_dir)
+        recorded = origins.get(src_rel)
+        if recorded is None:
+            LOG.warning("Restore of %s has no recorded origin; allowing legacy restore", src_rel)
+            return
+        if target != recorded:
+            raise RequestError(
+                "restore_target_mismatch",
+                "restore target %r is not the recorded origin %r of %s"
+                % (target, recorded, src_rel),
+            )
 
     def _perform_rate(self, src, rating):
         """Write EXIF and XMP Rating and verify the read-back.
@@ -1142,8 +1231,14 @@ class MoveAgent:
             _fsync_dir(os.path.dirname(src))
             LOG.info("Finished interrupted move: %s -> %s", src_rel, dest_rel)
         except OSError as err:
-            LOG.warning("Could not finish interrupted move %s -> %s: %s", src_rel, dest_rel, err)
-            return None
+            # The destination is published; keep the request and journal so a
+            # later pass finishes removing the source instead of re-planning
+            # (which would fail a restore with dest_exists or duplicate a junk).
+            raise RequestError(
+                "move_failed",
+                "published %s but could not remove %s: %s" % (dest_rel, src_rel, err),
+                retry=True,
+            )
         return ("completed", dest_rel)
 
     def _recovery_paths_ok(self, op, request, root_real, src, dest):
@@ -1315,16 +1410,22 @@ class MoveAgent:
         _fsync_dir(os.path.dirname(dest))
         _fsync_dir(os.path.dirname(src))
 
-    def _perform(self, op, src, dest):
+    def _perform(self, op, src, dest, journal_dest=None):
         """Move src to dest; only 'edit' may replace an existing destination.
 
         Returns the final destination (a _Junk name taken by another writer
         between planning and publishing is stepped over with a fresh suffix).
+        ``journal_dest`` is called with each destination before it is published
+        so a collision-stepped name is journaled before anything is moved.
         """
         if op == "edit":
+            if journal_dest is not None:
+                journal_dest(dest)
             self._replace(src, dest)
             return dest
         for attempt in range(8):
+            if journal_dest is not None:
+                journal_dest(dest)
             try:
                 self._publish_exclusive(src, dest)
                 return dest
@@ -1361,12 +1462,14 @@ class MoveAgent:
                 self._copy_publish_exclusive(src, dest)
                 return
             if err.errno in (errno.EPERM, errno.EOPNOTSUPP, _ENOTSUP):
-                # Filesystem without hard links: best-effort non-replacing move
-                LOG.warning("Hard links unsupported for %s; falling back to rename", dest)
-                if os.path.lexists(dest):
-                    raise FileExistsError(errno.EEXIST, "destination exists", dest)
-                os.replace(src, dest)
-                self._fsync_dirs(src, dest)
+                # Filesystem without hard links: copy into a destination created
+                # with O_EXCL, so an existing file is still never replaced.
+                LOG.warning(
+                    "Hard links unsupported for %s; copying instead", os.path.basename(dest)
+                )
+                self._copy_to_exclusive_dest(src, dest)
+                _fsync_dir(os.path.dirname(dest))
+                self._unlink_source(src)
                 return
             raise RequestError("move_failed", str(err))
         try:
@@ -1623,6 +1726,14 @@ class MoveAgent:
                         try:
                             st = instance_dir.lstat(entry)
                             if not stat.S_ISREG(st.st_mode) or st.st_mtime >= cutoff:
+                                continue
+                            # A journal whose request is still being processed is
+                            # recovery state, not an orphan: never prune it by age.
+                            stem = entry[: -len(JOURNAL_SUFFIX)]
+                            pending = os.path.join(
+                                self.spool_root, name, PROCESSING, stem + ".json"
+                            )
+                            if os.path.exists(pending):
                                 continue
                             instance_dir.unlink(entry)
                             pruned += 1
