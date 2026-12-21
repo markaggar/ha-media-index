@@ -148,7 +148,13 @@ def load_config(path):
         )
     instances = {}
     for name, entry in raw_instances.items():
-        if not isinstance(name, str) or not INSTANCE_NAME_RE.match(name):
+        # A leading @ . or _ makes the spool folder undiscoverable (see
+        # _list_instances), so such a name would never be scanned.
+        if (
+            not isinstance(name, str)
+            or not INSTANCE_NAME_RE.match(name)
+            or name.startswith(("@", ".", "_"))
+        ):
             raise ValueError("invalid spool instance name in 'instances': %r" % (name,))
         if not isinstance(entry, dict):
             raise ValueError(
@@ -244,6 +250,20 @@ def _is_within(path, root):
     if not root.endswith(os.sep):
         root = root + os.sep
     return path.startswith(root)
+
+
+def _dir_available(path):
+    """True when path is a directory that is not an empty mountpoint.
+
+    An unmounted volume can leave its mountpoint directory present but empty.
+    Treating that as an available media root would let recovery conclude that a
+    recorded move never happened (and discard its journal).
+    """
+    try:
+        with os.scandir(path) as entries:
+            return any(True for _ in entries)
+    except OSError:
+        return False
 
 
 def _validate_rel(rel_path):
@@ -539,6 +559,8 @@ class MoveAgent:
         )
         self.exiftool_version = None
         self._started_at = utc_now()
+        # Request ids already reported as deferred (warning once, then debug)
+        self._deferred_warned = set()
 
     # ─── capabilities ────────────────────────────────────────────────────────
 
@@ -881,6 +903,18 @@ class MoveAgent:
             )
         return entry["media_root"], entry["nas_path"]
 
+    def _defer(self, request_id, message, *args):
+        """Report a deferred request once at warning level; later passes debug.
+
+        A media root outage can last hours, and loop mode polls every few
+        seconds: warning on every pass would bury real errors in the log.
+        """
+        if request_id in self._deferred_warned:
+            LOG.debug(message, *args)
+        else:
+            self._deferred_warned.add(request_id)
+            LOG.warning(message, *args)
+
     def _handle_request(self, instance, dirs, journal_dir, request_id, stats):
         """Process a claimed request. Returns True once a durable result is published."""
         processing = dirs[PROCESSING]
@@ -900,11 +934,12 @@ class MoveAgent:
                 raise RequestError("unsupported_op", "unsupported op: %r" % (op,))
 
             media_root, nas_root = self._resolve_instance_root(instance, request)
-            if not os.path.isdir(nas_root):
+            if not _dir_available(nas_root):
                 if self._has_journal(journal_dir, request_id):
                     # A journal may record a move that already happened: keep the
                     # request so the next pass can replay it once the volume is back.
-                    LOG.warning(
+                    self._defer(
+                        request_id,
                         "Media root %s unavailable; deferring %s for journal recovery",
                         nas_root, request_id,
                     )
@@ -1008,7 +1043,8 @@ class MoveAgent:
             if err.retry and self._has_journal(journal_dir, request_id):
                 # Destination is published but the move is not finished; keep the
                 # request and journal so the next pass completes it.
-                LOG.warning(
+                self._defer(
+                    request_id,
                     "Deferring request %s (%s) for recovery: %s %s",
                     request_id, op or "?", err.code, err.message,
                 )
@@ -1049,7 +1085,7 @@ class MoveAgent:
     def _plan_rate(self, nas_root, media_root, request):
         """Validate a rate request and resolve (src, rating) without writing."""
         root_real = os.path.realpath(nas_root)
-        if not os.path.isdir(root_real):
+        if not _dir_available(root_real):
             raise RequestError("media_root_unavailable", media_root)
         rating = request.get("rating")
         if isinstance(rating, bool) or not isinstance(rating, int) or rating < 0 or rating > 5:
@@ -1082,13 +1118,22 @@ class MoveAgent:
     # ─── origin ledger (private state, authorises restores) ──────────────────
 
     def _load_origins(self, journal_dir):
-        """Map quarantined relative path -> original relative path."""
+        """Map quarantined relative path -> original relative path.
+
+        An absent ledger (files quarantined before it existed) is an empty map.
+        An unreadable, malformed or non-file ledger raises: a restore must not
+        silently fall back to the unpinned legacy path when the ledger cannot be
+        trusted.
+        """
         try:
             with journal_dir.open_regular(ORIGINS_FILE) as handle:
-                data = json.loads(handle.read().decode("utf-8"))
-        except (OSError, ValueError):
+                raw = handle.read()
+        except FileNotFoundError:
             return {}
-        return data if isinstance(data, dict) else {}
+        data = json.loads(raw.decode("utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("origin ledger is not a JSON object")
+        return data
 
     def _save_origins(self, journal_dir, origins):
         journal_dir.write_json(ORIGINS_FILE, origins, mode=0o600)
@@ -1096,7 +1141,13 @@ class MoveAgent:
     def _record_origin(self, journal_dir, src_rel, dest_rel):
         if not isinstance(src_rel, str) or not isinstance(dest_rel, str):
             return
-        origins = self._load_origins(journal_dir)
+        try:
+            origins = self._load_origins(journal_dir)
+        except (OSError, ValueError) as err:
+            # Never overwrite a ledger that could not be read: it still pins the
+            # origins of other quarantined files (and restores fail closed).
+            LOG.warning("Could not read origin ledger to record %s: %s", dest_rel, err)
+            return
         if origins.get(dest_rel) == src_rel:
             return
         origins[dest_rel] = src_rel
@@ -1108,7 +1159,11 @@ class MoveAgent:
     def _forget_origin(self, journal_dir, quarantined_rel):
         if not isinstance(quarantined_rel, str):
             return
-        origins = self._load_origins(journal_dir)
+        try:
+            origins = self._load_origins(journal_dir)
+        except (OSError, ValueError) as err:
+            LOG.warning("Could not read origin ledger to clear %s: %s", quarantined_rel, err)
+            return
         if origins.pop(quarantined_rel, None) is None:
             return
         try:
@@ -1123,11 +1178,18 @@ class MoveAgent:
         spool share), so a compromised Home Assistant cannot rename a photo by
         queueing a junk move followed by a restore to an arbitrary unused path.
         Files quarantined before the ledger existed have no entry and are allowed
-        with a warning.
+        with a warning; a ledger that cannot be read rejects the restore instead
+        of silently disabling the pinning.
         """
         src_rel = request.get("path")
         target = request.get("restore_target")
-        origins = self._load_origins(journal_dir)
+        try:
+            origins = self._load_origins(journal_dir)
+        except (OSError, ValueError) as err:
+            raise RequestError(
+                "restore_origin_unreadable",
+                "origin ledger could not be read: %s" % err,
+            )
         recorded = origins.get(src_rel)
         if recorded is None:
             LOG.warning("Restore of %s has no recorded origin; allowing legacy restore", src_rel)
@@ -1256,8 +1318,11 @@ class MoveAgent:
             dest = self._resolve(root_real, _validate_rel(dest_rel))
         except (RequestError, OSError):
             return None
-        if not os.path.isdir(root_real):
-            return None
+        if not _dir_available(root_real):
+            # The media root vanished (or is an empty mountpoint) while the request
+            # is in processing: the journal may record a finished move, so defer
+            # instead of reporting not_found and discarding that record.
+            raise RequestError("media_root_unavailable", nas_root, retry=True)
         if not self._recovery_paths_ok(op, request, root_real, src, dest):
             return None
         src_exists = os.path.lexists(src)
@@ -1361,7 +1426,7 @@ class MoveAgent:
     def _plan(self, op, nas_root, media_root, request):
         """Validate the request and resolve (src, dest, dest_rel) without moving."""
         root_real = os.path.realpath(nas_root)
-        if not os.path.isdir(root_real):
+        if not _dir_available(root_real):
             raise RequestError("media_root_unavailable", media_root)
 
         parts = _validate_rel(request.get("path"))
@@ -1682,6 +1747,7 @@ class MoveAgent:
         }
         try:
             dirs[subdir].write_json(request_id + ".json", payload)
+            self._deferred_warned.discard(request_id)
             return True
         except OSError as err:
             LOG.error("Could not write %s result for %s: %s", subdir, request_id, err)

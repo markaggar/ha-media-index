@@ -377,6 +377,17 @@ class TestLoadConfig:
         with pytest.raises(ValueError):
             load_config(str(cfg))
 
+    @pytest.mark.parametrize("name", ["_PhotoLibrary_01krscb3", "@hidden", ".dot"])
+    def test_reserved_instance_name_prefix_rejected(self, tmp_path, name):
+        """@ . _ prefixes are skipped by discovery, so such a mapping would never run."""
+        cfg = tmp_path / "c.json"
+        cfg.write_text(json.dumps({
+            "spool_root": str(tmp_path / "spool"),
+            "instances": {name: {"media_root": "/media/x", "nas_path": "/volume1/x"}},
+        }))
+        with pytest.raises(ValueError):
+            load_config(str(cfg))
+
     @pytest.mark.parametrize("entry", [
         "not-an-object",
         {},
@@ -710,6 +721,42 @@ class TestRestore:
         env["agent"].run_once()
         assert _result(env, _rid(), "failed")["error"] == "invalid_restore_target"
 
+    @pytest.mark.parametrize("content", ["{corrupt", "[]", "\xff\xfe\x00"])
+    def test_restore_with_unreadable_ledger_fails_closed(self, env, content):
+        media = env["media"]
+        rid = _rid("e")
+        _write_media(media / "_Junk" / "img.jpg")
+        env["state_dir"].mkdir(parents=True, exist_ok=True)
+        ledger = env["state_dir"] / _agent_mod.ORIGINS_FILE
+        ledger.write_text(content, encoding="latin-1")
+
+        _enqueue(
+            env,
+            _request_payload(rid, "restore", "_Junk/img.jpg", restore_target="anywhere/img.jpg"),
+        )
+        stats = env["agent"].run_once()
+
+        # The ledger exists but cannot be trusted: never fall back to the
+        # unpinned legacy restore path
+        assert stats["failed"] == 1
+        assert _result(env, rid, "failed")["error"] == "restore_origin_unreadable"
+        assert (media / "_Junk" / "img.jpg").exists()
+        assert not (media / "anywhere").exists()
+
+    def test_move_completes_with_corrupt_ledger_and_leaves_it_untouched(self, env):
+        media = env["media"]
+        env["state_dir"].mkdir(parents=True, exist_ok=True)
+        ledger = env["state_dir"] / _agent_mod.ORIGINS_FILE
+        ledger.write_text("{corrupt", encoding="latin-1")
+
+        _write_media(media / "img.jpg")
+        _enqueue(env, _request_payload(_rid("a"), "junk", "img.jpg"))
+        stats = env["agent"].run_once()
+
+        assert stats["completed"] == 1
+        assert (media / "_Junk" / "img.jpg").exists()
+        assert ledger.read_text(encoding="latin-1") == "{corrupt"
+
 
 # ─── validation / rejection ──────────────────────────────────────────────────
 
@@ -717,6 +764,7 @@ class TestRestore:
 class TestValidation:
     def test_path_traversal_rejected(self, env):
         media = env["media"]
+        _write_media(media / "keep.jpg")  # a populated root, so it is not "unavailable"
         outside = _write_media(env["spool"].parent / "outside.jpg")
         _enqueue(env, _request_payload(_rid(), "junk", "../outside.jpg"))
         env["agent"].run_once()
@@ -724,11 +772,13 @@ class TestValidation:
         assert outside.exists()
 
     def test_absolute_path_rejected(self, env):
+        _write_media(env["media"] / "keep.jpg")
         _enqueue(env, _request_payload(_rid(), "junk", "/etc/passwd"))
         env["agent"].run_once()
         assert _result(env, _rid(), "failed")["error"] == "invalid_path"
 
     def test_backslash_path_rejected(self, env):
+        _write_media(env["media"] / "keep.jpg")
         _enqueue(env, _request_payload(_rid(), "junk", "a\\b.jpg"))
         env["agent"].run_once()
         assert _result(env, _rid(), "failed")["error"] == "invalid_path"
@@ -754,6 +804,7 @@ class TestValidation:
         assert outside_file.exists()
 
     def test_missing_source_fails(self, env):
+        _write_media(env["media"] / "keep.jpg")  # the library is populated
         _enqueue(env, _request_payload(_rid(), "junk", "missing.jpg"))
         env["agent"].run_once()
         assert _result(env, _rid(), "failed")["error"] == "not_found"
@@ -927,6 +978,7 @@ class TestJournalRecovery:
 
     def test_interrupted_move_missing_both_reports_not_found(self, env):
         rid = _rid("d")
+        _write_media(env["media"] / "other.jpg")  # a populated root: absence is real
         _enqueue(env, _request_payload(rid, "junk", "img.jpg"), subdir="processing")
         _journal(env, rid, "executing", "junk", "img.jpg", "_Junk/img.jpg")
 
@@ -1209,6 +1261,62 @@ class TestDestinationRaces:
         stats2 = env["agent"].run_once()
         assert stats2["completed"] == 1
         assert _result(env, rid)["dest_path"] == "_Junk/img.jpg"
+
+    def test_empty_media_root_with_journal_is_deferred(self, env, tmp_path):
+        """An unmounted volume can leave its mountpoint present but empty."""
+        media = env["media"]
+        rid = _rid("f")
+        moved = _write_media(media / "_Junk" / "img.jpg", "moved")
+        _enqueue(env, _request_payload(rid, "junk", "img.jpg"), subdir="processing")
+        _journal(env, rid, "moved", "junk", "img.jpg", "_Junk/img.jpg")
+        holding = tmp_path / "holding"
+        holding.mkdir()
+        moved.rename(holding / "img.jpg")
+        (media / "_Junk").rmdir()
+        assert list(media.iterdir()) == []
+
+        stats = env["agent"].run_once()
+
+        # Must not report not_found and discard the journal of a finished move
+        assert stats["completed"] == 0 and stats["failed"] == 0
+        assert (env["instance_dir"] / "processing" / f"{rid}.json").exists()
+        assert (env["state_dir"] / f"{rid}.journal").exists()
+
+        (media / "_Junk").mkdir()
+        (holding / "img.jpg").rename(media / "_Junk" / "img.jpg")
+        stats2 = env["agent"].run_once()
+        assert stats2["completed"] == 1
+        assert _result(env, rid)["dest_path"] == "_Junk/img.jpg"
+        assert rid not in env["agent"]._deferred_warned
+
+    def test_empty_media_root_without_journal_is_unavailable(self, env):
+        media = env["media"]
+        rid = _rid("e")
+        _write_media(media / "img.jpg")
+        _enqueue(env, _request_payload(rid, "junk", "img.jpg"))
+        (media / "img.jpg").unlink()  # the root is now an empty directory
+
+        stats = env["agent"].run_once()
+
+        assert stats["failed"] == 1
+        assert _result(env, rid, "failed")["error"] == "media_root_unavailable"
+
+    def test_deferral_warning_is_logged_once_per_request(self, env, caplog):
+        media = env["media"]
+        rid = _rid("7")
+        moved = _write_media(media / "_Junk" / "img.jpg", "moved")
+        _enqueue(env, _request_payload(rid, "junk", "img.jpg"), subdir="processing")
+        _journal(env, rid, "moved", "junk", "img.jpg", "_Junk/img.jpg")
+        moved.unlink()
+        (media / "_Junk").rmdir()
+
+        with caplog.at_level("WARNING", logger="media_index_move_agent"):
+            for _ in range(3):
+                env["agent"].run_once()
+
+        deferred = [r for r in caplog.records if "deferring" in r.getMessage()]
+        assert len(deferred) == 1
+        assert "deferring" in deferred[0].getMessage()
 
     def test_recovery_unlink_failure_is_retryable(self, env, monkeypatch):
         media = env["media"]

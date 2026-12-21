@@ -357,6 +357,59 @@ class TestTimeoutSweep:
         assert row["error"] is None
         assert await cache.get_file_by_path(original) is None
 
+    async def test_interrupted_reopen_after_timeout_is_retried(self, env, monkeypatch):
+        """A failure between 'completed' and un-acknowledging keeps the result retryable."""
+        base, spool, cache = env["base"], env["spool"], env["cache"]
+        rid = "9" * 32
+        original = str(base / "img.jpg")
+        _touch_file(base / "img.jpg")
+        await cache.record_file_move(
+            original, str(base / "_Junk" / "img.jpg"), "junk", request_id=rid, status="pending"
+        )
+        old = int(time.time()) - 48 * 3600
+        await cache._db.execute(
+            "UPDATE move_history SET moved_at = ?, updated_at = ? WHERE request_id = ?",
+            (old, old, rid),
+        )
+        await cache._db.commit()
+        await env["reconciler"].reconcile_once()
+        row = await _row(env, rid)
+        # Timed out and reinstated: acknowledged (restored=1) but still unsettled
+        assert row["status"] == "failed"
+        assert row["restored"] == 1
+        assert row["settled"] == 0
+        await cache.add_file(_file_data(original))
+
+        _write_result(spool, "done", rid, "junk", "completed", dest_path="_Junk/img.jpg")
+        real_unrestored = cache.mark_move_unrestored
+        calls = {"n": 0}
+
+        async def flaky_unrestored(move_id):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise RuntimeError("crash before re-open")
+            return await real_unrestored(move_id)
+
+        monkeypatch.setattr(cache, "mark_move_unrestored", flaky_unrestored)
+
+        await env["reconciler"].reconcile_once()
+        # The completion is kept and the row stays unsettled, so it is retried
+        assert (spool / "done" / f"{rid}.json").exists()
+        assert (await _row(env, rid))["settled"] == 0
+
+        await env["reconciler"].reconcile_once()
+        assert not (spool / "done" / f"{rid}.json").exists()
+        row = await _row(env, rid)
+        assert row["status"] == "completed"
+        assert row["restored"] == 0
+        assert row["settled"] == 1
+        # The quarantined file is offered to the restore services again
+        pending = [
+            m for m in await cache.get_pending_restores("_Junk")
+            if m["original_path"] == original
+        ]
+        assert [m["id"] for m in pending] == [row["id"]]
+
 
 async def _insert_move(cache, original, new_path, reason, status):
     await cache.record_file_move(original, new_path, reason, status=status)

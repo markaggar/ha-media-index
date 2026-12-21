@@ -455,18 +455,23 @@ class SpoolReconciler:
             await self._enqueue_inverse_restore(row, dest_abs, stats)
             await self._cache.mark_move_settled(move_id=row["id"])
         else:
+            # Record completion (still unsettled, so a crash is retried) before the
+            # side effects, and settle only once they are committed: an
+            # interrupted re-open would otherwise leave the row acknowledged
+            # (restored=1) while the file sits in quarantine.
             await self._cache.update_move_status(
                 MOVE_STATUS_COMPLETED,
                 request_id=request_id,
                 new_path=dest_abs or row["new_path"],
                 error=None,
-                settled=True,
+                settled=False,
             )
             if row["restored"]:
                 # Late completion of a move whose earlier failure was already
                 # acknowledged: the file really is in quarantine now, so offer it
                 # for restore again.
                 await self._cache.mark_move_unrestored(row["id"])
+            await self._cache.mark_move_settled(request_id=request_id)
         stats["completed"] += 1
         _LOGGER.info(
             "Spool move completed: %s -> %s", row["original_path"], dest_abs or row["new_path"]
