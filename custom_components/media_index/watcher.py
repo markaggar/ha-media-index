@@ -254,7 +254,8 @@ class MediaFileEventHandler(FileSystemEventHandler):
     async def _handle_new_file(self, file_path: str):
         """Handle new file addition."""
         try:
-            # Use scanner's scan_file which properly extracts and stores EXIF
+            # scan_file skips files with a queued spool move (the file is still on
+            # disk until the NAS helper runs, but is logically deleted/edited)
             success = await self.scanner.scan_file(file_path)
             if success:
                 _LOGGER.debug("Added new file to cache: %s", file_path)
@@ -266,7 +267,6 @@ class MediaFileEventHandler(FileSystemEventHandler):
     async def _handle_modified_file(self, file_path: str):
         """Handle file modification."""
         try:
-            # Use scanner's scan_file which properly extracts and updates EXIF
             success = await self.scanner.scan_file(file_path)
             if success:
                 _LOGGER.debug("Updated file in cache: %s", file_path)

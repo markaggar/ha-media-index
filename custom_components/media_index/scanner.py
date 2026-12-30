@@ -248,6 +248,18 @@ class MediaScanner:
                     # Fallback for testing without hass
                     media_files = self._walk_directory(scan_path, max_depth)
                 
+                # Skip files with queued spool moves (still on disk until the NAS
+                # helper runs, but logically deleted/edited already)
+                pending_paths = await self.cache.get_pending_move_paths()
+                if pending_paths:
+                    skipped_pending = [m for m in media_files if m['path'] in pending_paths]
+                    if skipped_pending:
+                        _LOGGER.debug(
+                            "Skipping %d file(s) with pending move requests",
+                            len(skipped_pending),
+                        )
+                    media_files = [m for m in media_files if m['path'] not in pending_paths]
+
                 # Add files to cache
                 for metadata in media_files:
                     try:
@@ -327,6 +339,14 @@ class MediaScanner:
                                     continue  # Don't overwrite with empty data
                         
                         file_id = await self.cache.add_file(metadata)
+                        if file_id <= 0:
+                            # A move request for this path was reserved while this
+                            # scan was in flight; add_file() refused the insert.
+                            _LOGGER.debug(
+                                "Skipping index insert for %s: move request pending",
+                                metadata['path'],
+                            )
+                            continue
                         files_added += 1
                         
                         _LOGGER.debug("💾 File added with ID %s: %s", file_id, metadata['path'])
@@ -468,6 +488,11 @@ class MediaScanner:
                 _LOGGER.debug("Not a media file: %s", file_path)
                 return False
             
+            # Skip files with a queued spool move (logically deleted/edited already)
+            if await self.cache.has_pending_move(file_path):
+                _LOGGER.debug("Skipping scan of file with pending move request: %s", file_path)
+                return False
+
             # Get basic file metadata
             metadata = self._get_file_metadata(file_path)
             if not metadata:
@@ -533,7 +558,12 @@ class MediaScanner:
             # Add to database
             file_id = await self.cache.add_file(metadata)
             if file_id <= 0:
-                _LOGGER.warning("Failed to add file to database: %s", file_path)
+                if await self.cache.has_pending_move(file_path):
+                    _LOGGER.debug(
+                        "Skipping scan of file with pending move request: %s", file_path
+                    )
+                else:
+                    _LOGGER.warning("Failed to add file to database: %s", file_path)
                 return False
             
             # Store EXIF/video metadata in exif_data table

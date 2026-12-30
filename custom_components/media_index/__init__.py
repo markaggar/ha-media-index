@@ -1,9 +1,12 @@
 """Media Index integration for Home Assistant."""
 import asyncio
+import errno
+import json
 import logging
 import mimetypes
 import os
 import time
+import uuid
 from datetime import timedelta
 from pathlib import Path
 
@@ -12,7 +15,7 @@ import voluptuous as vol
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant, ServiceCall, SupportsResponse
-from homeassistant.exceptions import HomeAssistantError
+from homeassistant.exceptions import ConfigEntryNotReady, HomeAssistantError
 from homeassistant.helpers.typing import ConfigType
 from homeassistant.helpers.event import async_track_time_interval, async_track_time_change
 import homeassistant.helpers.config_validation as cv
@@ -83,9 +86,41 @@ from .const import (
     SERVICE_MIRROR_TO_CAST,
     SERVICE_STOP_CAST,
     EVENT_SYNC_UPDATED,
+    CONF_MOVE_MODE,
+    CONF_SPOOL_FOLDER,
+    CONF_SPOOL_MAX_PENDING,
+    CONF_SPOOL_PENDING_TIMEOUT_HOURS,
+    CONF_SPOOL_POLL_INTERVAL,
+    DEFAULT_MOVE_MODE,
+    DEFAULT_SPOOL_MAX_PENDING,
+    DEFAULT_SPOOL_PENDING_TIMEOUT_HOURS,
+    DEFAULT_SPOOL_POLL_INTERVAL,
+    MOVE_MODE_DIRECT,
+    MOVE_MODE_SPOOL,
 )
-from .cache_manager import CacheManager
+from .cache_manager import (
+    CacheManager,
+    MOVE_STATUS_CANCELLED,
+    MOVE_STATUS_COMPLETED,
+    MOVE_STATUS_FAILED,
+    MOVE_STATUS_PENDING,
+    MOVE_STATUS_RESTORE_PENDING,
+    MOVE_STATUS_RESTORED,
+)
+from .file_mover import (
+    DirectMover,
+    MoveOp,
+    MoveRequest,
+    SpoolMover,
+    prepare_spool_root,
+    spool_instance_dir_name,
+    STATUS_COMPLETED,
+    STATUS_DESTINATION_EXISTS,
+    STATUS_NOT_FOUND,
+    STATUS_QUEUED,
+)
 from .scanner import MediaScanner
+from .spool_reconciler import SpoolReconciler, reinstate_indexed_file
 from .watcher import MediaWatcher
 from .exif_parser import ExifParser
 from .video_parser import VideoMetadataParser
@@ -766,12 +801,90 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     else:
         _LOGGER.debug("Using configured media_source_uri: %s", media_source_uri)
     
+    # Select file move backend
+    # direct: shutil.move inside HA (needs write access to the media share)
+    # spool: write requests to a spool folder for a NAS-side helper to execute
+    move_mode = config.get(CONF_MOVE_MODE, DEFAULT_MOVE_MODE)
+    reconciler = None
+    if move_mode == MOVE_MODE_SPOOL:
+        spool_root = (config.get(CONF_SPOOL_FOLDER) or "").strip()
+        if not spool_root:
+            _LOGGER.error(
+                "move_mode is 'spool' but no spool_folder is configured for %s",
+                base_folder,
+            )
+            await cache_manager.close()
+            return False
+        instance_name = spool_instance_dir_name(entry.entry_id, base_folder)
+        try:
+            await hass.async_add_executor_job(
+                _prepare_spool_root_checked, spool_root, base_folder, instance_name
+            )
+        except Exception as e:
+            await cache_manager.close()
+            transient_errnos = {
+                getattr(errno, name)
+                for name in ("EIO", "ENODEV", "ENXIO", "ESTALE", "ETIMEDOUT", "EHOSTDOWN", "EHOSTUNREACH")
+                if hasattr(errno, name)
+            }
+            if isinstance(e, (FileNotFoundError, NotADirectoryError)) or (
+                isinstance(e, OSError)
+                and not isinstance(e, PermissionError)
+                and e.errno in transient_errnos
+            ):
+                # Share not mounted yet (e.g. during HA startup): let HA retry
+                raise ConfigEntryNotReady(
+                    f"Spool folder {spool_root} is not available for {base_folder}: {e}"
+                ) from e
+            _LOGGER.error(
+                "Spool folder %s is not usable for %s (move_mode=spool): %s. "
+                "Fix the spool_folder option or switch move_mode back to 'direct'.",
+                spool_root,
+                base_folder,
+                e,
+            )
+            return False
+        mover = SpoolMover(
+            hass,
+            base_folder,
+            spool_root,
+            instance_name,
+            cache_manager=cache_manager,
+            max_pending=config.get(CONF_SPOOL_MAX_PENDING, DEFAULT_SPOOL_MAX_PENDING),
+        )
+        reconciler = SpoolReconciler(
+            hass,
+            mover,
+            cache_manager,
+            scanner,
+            base_folder,
+            spool_root,
+            instance_name,
+            pending_timeout_hours=config.get(
+                CONF_SPOOL_PENDING_TIMEOUT_HOURS, DEFAULT_SPOOL_PENDING_TIMEOUT_HOURS
+            ),
+        )
+        await reconciler.async_start(
+            config.get(CONF_SPOOL_POLL_INTERVAL, DEFAULT_SPOOL_POLL_INTERVAL)
+        )
+        _LOGGER.info(
+            "File move mode: spool (spool_folder=%s, instance=%s)", spool_root, instance_name
+        )
+    else:
+        if move_mode != MOVE_MODE_DIRECT:
+            _LOGGER.warning(
+                "Unknown move_mode %r for %s; using 'direct'", move_mode, base_folder
+            )
+        mover = DirectMover(hass, base_folder)
+
     # Store instances
     hass.data[DOMAIN][entry.entry_id]["cache_manager"] = cache_manager
     hass.data[DOMAIN][entry.entry_id]["scanner"] = scanner
     hass.data[DOMAIN][entry.entry_id]["watcher"] = watcher
     hass.data[DOMAIN][entry.entry_id]["geocode_service"] = geocode_service
     hass.data[DOMAIN][entry.entry_id]["config"] = config
+    hass.data[DOMAIN][entry.entry_id]["mover"] = mover
+    hass.data[DOMAIN][entry.entry_id]["reconciler"] = reconciler
     hass.data[DOMAIN][entry.entry_id]["cast_session_manager"] = CastSessionManager()
     
     # Set up platforms BEFORE starting scan so sensor exists
@@ -1086,6 +1199,97 @@ def _get_entry_id_from_call(hass: HomeAssistant, call: ServiceCall) -> str:
         return entry_id
     
     raise ValueError("No Media Index integration instance found")
+
+
+def _prepare_spool_root_checked(spool_root: str, base_folder: str, instance_name: str) -> None:
+    """Validate the spool folder location and prepare this instance's directories.
+
+    The spool must not live inside the media root (HA would otherwise have write
+    access inside the media tree), and it must be writable by HA. Several Media
+    Index instances may share one spool root; each uses its own subfolder.
+    """
+    base_real = os.path.realpath(base_folder)
+    spool_real = os.path.realpath(spool_root)
+    base_prefix = base_real.rstrip(os.sep) + os.sep
+    if spool_real == base_real or spool_real.startswith(base_prefix):
+        raise ValueError(
+            f"spool_folder ({spool_root}) must not be inside base_folder ({base_folder})"
+        )
+    prepare_spool_root(spool_root, instance_name)
+
+
+async def _queue_spool_rating(
+    instance: dict, file_path: str, is_favorite: bool, rating: int, file_ext: str
+) -> dict:
+    """Queue an in-place rating write for the NAS helper (move_mode 'spool').
+
+    Mirrors direct mode's write_rating, which only writes JPEG ratings, so other
+    file types stay database-only. The request is queued only when the helper's
+    heartbeat advertises the 'rate' op (it needs ExifTool); a new rating cancels
+    any request still pending for the same file so the latest click wins.
+    """
+    cache_manager = instance["cache_manager"]
+    mover = instance["mover"]
+    response = {
+        "file_path": file_path,
+        "is_favorite": is_favorite,
+        "exif_updated": False,
+        "status": "success",
+    }
+    if file_ext not in {".jpg", ".jpeg"}:
+        response["exif_update"] = "unsupported"
+        return response
+    if not await mover.supports_op(MoveOp.RATE):
+        response["exif_update"] = "unavailable"
+        _LOGGER.debug(
+            "NAS helper does not advertise rating support; favourite for %s is "
+            "stored in the database only",
+            file_path,
+        )
+        return response
+
+    # The supersede -> record -> publish sequence (and reconciliation) runs under
+    # the mover's operation lock so concurrent mark_favorite calls cannot both
+    # read an empty pending list and leave two live requests that the helper may
+    # apply in either order.
+    async with mover.operation_lock:
+        for pending in await cache_manager.find_pending_rate_requests(file_path):
+            if not await mover.cancel(pending["request_id"]):
+                _LOGGER.warning(
+                    "Could not cancel superseded rating request %s for %s",
+                    pending["request_id"], file_path,
+                )
+        request = MoveRequest(
+            op=MoveOp.RATE, source_path=file_path, request_id=uuid.uuid4().hex, rating=rating
+        )
+        await cache_manager.record_file_move(
+            original_path=file_path,
+            new_path=file_path,
+            reason="rate",
+            request_id=request.request_id,
+            status=MOVE_STATUS_PENDING,
+            rating=rating,
+        )
+        result = await mover.move(request)
+    if result.status == STATUS_QUEUED:
+        response["exif_update"] = "queued"
+        response["request_id"] = request.request_id
+        return response
+    try:
+        await cache_manager.update_move_status(
+            MOVE_STATUS_FAILED,
+            request_id=request.request_id,
+            error=result.error or result.status,
+            settled=True,
+        )
+    except Exception as e:  # noqa: BLE001 - the response still reports the failure
+        _LOGGER.error("Failed to mark rating request %s failed: %s", request.request_id, e)
+    response["exif_update"] = "failed"
+    response["error"] = result.error or result.status
+    _LOGGER.warning(
+        "Could not queue rating write for %s: %s", file_path, result.error or result.status
+    )
+    return response
 
 
 def _get_instance_data(hass: HomeAssistant, call: ServiceCall) -> dict:
@@ -1479,6 +1683,13 @@ def _register_services(hass: HomeAssistant):
             # Determine file type to use appropriate parser
             file_ext = Path(file_path).suffix.lower()
             # Debug: File extension, rating to write (logging removed)
+
+            mover = instance.get("mover")
+            if mover is not None and mover.deferred:
+                # Spool mode: the NAS helper owns writes to the media share
+                return await _queue_spool_rating(
+                    instance, file_path, is_favorite, rating, file_ext
+                )
             
             if file_ext in {'.jpg', '.jpeg', '.png', '.tiff', '.tif', '.heic'}:
                 # Debug: Calling ExifParser.write_rating (logging removed)
@@ -1515,12 +1726,94 @@ def _register_services(hass: HomeAssistant):
                 "error": str(e)
             }
     
+    async def _move_to_quarantine(instance: dict, op: MoveOp, file_path: str) -> dict:
+        """Move a file into _Junk/_Edit via the configured mover.
+
+        In spool mode the pending history row (with a DB snapshot for rollback)
+        and the index removal are committed *before* the request is published,
+        so the reconciler can never observe a result for a request whose local
+        state is still being written. If the request cannot be queued both are
+        rolled back.
+        """
+        cache_manager = instance["cache_manager"]
+        mover = instance["mover"]
+        scanner = instance["scanner"]
+
+        if mover.deferred:
+            request = MoveRequest(op=op, source_path=file_path, request_id=uuid.uuid4().hex)
+            expected_dest = await mover.expected_destination(request)
+            snapshot = await cache_manager.get_file_snapshot(file_path)
+            snapshot_json = json.dumps(snapshot) if snapshot else None
+            # Serialise the whole reserve -> DB delete -> publish sequence with
+            # reconciliation and cancellation: no poll may republish the row
+            # while the service is still publishing it, and a second delete/edit
+            # of the same path (still on disk until the helper runs) is rejected
+            # instead of queueing a second request without the snapshot.
+            async with mover.operation_lock:
+                reserved = await cache_manager.record_reserved_move(
+                    original_path=file_path,
+                    new_path=expected_dest,
+                    reason=op.value,
+                    request_id=request.request_id,
+                    snapshot_json=snapshot_json,
+                )
+                if not reserved:
+                    return {
+                        "status": "error",
+                        "error": "A move for this file is already queued",
+                    }
+                try:
+                    # Remove from database (excluded from queries immediately; a
+                    # concurrent scan cannot re-insert it while the row is pending)
+                    await cache_manager.delete_file(file_path)
+                except Exception:
+                    await cache_manager.update_move_status(
+                        MOVE_STATUS_FAILED,
+                        request_id=request.request_id,
+                        error="index_update_failed",
+                        settled=True,
+                    )
+                    raise
+                result = await mover.move(request)
+            if result.status == STATUS_QUEUED:
+                return {
+                    "status": "queued",
+                    "dest_path": result.dest_path,
+                    "request_id": request.request_id,
+                }
+            try:
+                # Request was never published, so no helper outcome is outstanding
+                await cache_manager.update_move_status(
+                    MOVE_STATUS_FAILED,
+                    request_id=request.request_id,
+                    error=result.error,
+                    settled=True,
+                )
+            except Exception as e:
+                _LOGGER.error("Failed to mark move %s failed: %s", request.request_id, e)
+            # The file never moved: put it back in the index (snapshot + scan)
+            await reinstate_indexed_file(
+                cache_manager, scanner, file_path, snapshot_json,
+                media_root=instance["config"].get(CONF_BASE_FOLDER),
+            )
+            return {"status": "error", "error": result.error}
+
+        result = await mover.move(MoveRequest(op=op, source_path=file_path))
+        if result.status != STATUS_COMPLETED:
+            return {"status": "error", "error": result.error}
+        snapshot = await cache_manager.get_file_snapshot(file_path)
+        await cache_manager.record_file_move(
+            original_path=file_path,
+            new_path=result.dest_path,
+            reason=op.value,
+            snapshot_json=json.dumps(snapshot) if snapshot else None,
+        )
+        await cache_manager.delete_file(file_path)
+        return {"status": "success", "dest_path": result.dest_path}
+
     async def handle_delete_media(call):
         """Handle delete_media service call."""
-        import shutil
-        
         instance = _get_instance_data(hass, call)
-        cache_manager = instance["cache_manager"]
         config = instance["config"]
         
         # Get file_path from either file_path parameter or media_source_uri
@@ -1548,49 +1841,10 @@ def _register_services(hass: HomeAssistant):
                 "error": "Either file_path or media_source_uri required"
             }
         
-        base_folder = config.get(CONF_BASE_FOLDER, "/media")
-        
         _LOGGER.info("Deleting media file: %s", file_path)
-        
-        try:
-            # Create junk folder if it doesn't exist
-            junk_folder = Path(base_folder) / "_Junk"
-            junk_folder.mkdir(exist_ok=True)
-            
-            # Get file name and create destination path
-            file_name = Path(file_path).name
-            dest_path = junk_folder / file_name
-            
-            # Handle duplicate names by appending number
-            counter = 1
-            while dest_path.exists():
-                stem = Path(file_path).stem
-                suffix = Path(file_path).suffix
-                dest_path = junk_folder / f"{stem}_{counter}{suffix}"
-                counter += 1
-            
-            # Move file to junk folder
-            await hass.async_add_executor_job(
-                shutil.move,
-                file_path,
-                str(dest_path)
-            )
-            
-            # Record the move in move_history so it can be restored later
-            await cache_manager.record_file_move(
-                original_path=file_path,
-                new_path=str(dest_path),
-                reason="junk"
-            )
 
-            # Remove from database
-            await cache_manager.delete_file(file_path)
-            
-            return {
-                "file_path": file_path,
-                "junk_path": str(dest_path),
-                "status": "success"
-            }
+        try:
+            outcome = await _move_to_quarantine(instance, MoveOp.JUNK, file_path)
         except Exception as e:
             _LOGGER.error("Error deleting file: %s", e)
             return {
@@ -1598,13 +1852,27 @@ def _register_services(hass: HomeAssistant):
                 "status": "error",
                 "error": str(e)
             }
+
+        if outcome["status"] == "error":
+            _LOGGER.error("Error deleting file: %s", outcome.get("error"))
+            return {
+                "file_path": file_path,
+                "status": "error",
+                "error": outcome.get("error")
+            }
+
+        response = {
+            "file_path": file_path,
+            "junk_path": outcome["dest_path"],
+            "status": outcome["status"],
+        }
+        if outcome["status"] == "queued":
+            response["request_id"] = outcome["request_id"]
+        return response
     
     async def handle_mark_for_edit(call):
         """Handle mark_for_edit service call."""
-        import shutil
-        
         instance = _get_instance_data(hass, call)
-        cache_manager = instance["cache_manager"]
         config = instance["config"]
         
         # Get file_path from either file_path parameter or media_source_uri
@@ -1631,43 +1899,9 @@ def _register_services(hass: HomeAssistant):
                 "status": "error",
                 "error": "Either file_path or media_source_uri required"
             }
-        
-        base_folder = config.get(CONF_BASE_FOLDER, "/media")
-        
+
         try:
-            # Create edit folder if it doesn't exist
-            edit_folder = Path(base_folder) / "_Edit"
-            edit_folder.mkdir(exist_ok=True)
-            
-            # Get file name and create destination path
-            file_name = Path(file_path).name
-            dest_path = edit_folder / file_name
-            
-            # If destination already exists, we'll overwrite it
-            # (Don't add _1 suffix - just move/overwrite)
-            
-            # Move file to edit folder
-            await hass.async_add_executor_job(
-                shutil.move,
-                file_path,
-                str(dest_path)
-            )
-            
-            # Record the move in move_history table (without _1 suffix)
-            await cache_manager.record_file_move(
-                original_path=file_path,
-                new_path=str(dest_path),
-                reason="edit"
-            )
-            
-            # Remove from database (will be re-added on next scan if moved back)
-            await cache_manager.delete_file(file_path)
-            
-            return {
-                "file_path": file_path,
-                "edit_path": str(dest_path),
-                "status": "success"
-            }
+            outcome = await _move_to_quarantine(instance, MoveOp.EDIT, file_path)
         except Exception as e:
             _LOGGER.error("Error marking file for edit: %s", e)
             return {
@@ -1675,6 +1909,23 @@ def _register_services(hass: HomeAssistant):
                 "status": "error",
                 "error": str(e)
             }
+
+        if outcome["status"] == "error":
+            _LOGGER.error("Error marking file for edit: %s", outcome.get("error"))
+            return {
+                "file_path": file_path,
+                "status": "error",
+                "error": outcome.get("error")
+            }
+
+        response = {
+            "file_path": file_path,
+            "edit_path": outcome["dest_path"],
+            "status": outcome["status"],
+        }
+        if outcome["status"] == "queued":
+            response["request_id"] = outcome["request_id"]
+        return response
     
     async def handle_cleanup_database(call):
         """Handle cleanup_database service call."""
@@ -1771,14 +2022,111 @@ def _register_services(hass: HomeAssistant):
                 "error": str(err)
             }
     
-    async def handle_restore_edited_files(call):
-        """Handle restore_edited_files service call."""
-        import shutil
-        import os
-        
-        instance = _get_instance_data(hass, call)
+    async def _restore_move_entry(instance: dict, move: dict) -> dict:
+        """Restore (or cancel) one move_history entry; returns a result record."""
         cache_manager = instance["cache_manager"]
         scanner = instance["scanner"]
+        mover = instance["mover"]
+        reconciler = instance.get("reconciler")
+
+        move_id = move["id"]
+        original_path = move["original_path"]
+        current_path = move["new_path"]
+        base_result = {
+            "original_path": original_path,
+            "current_path": current_path,
+        }
+
+        try:
+            if mover.deferred:
+                if reconciler is None:
+                    raise RuntimeError("spool reconciler is not running")
+                # Cancellation, claim and restore publication all happen under the
+                # reconciler lock; the result carries the fresh paths from the row.
+                outcome = await reconciler.async_resolve_restore(move_id)
+                result = {
+                    "status": outcome["status"],
+                    "original_path": outcome.get("original_path", original_path),
+                    "current_path": outcome.get("current_path", current_path),
+                }
+                if outcome.get("request_id"):
+                    result["request_id"] = outcome["request_id"]
+                if outcome.get("error"):
+                    result["error"] = outcome["error"]
+                return result
+
+            result = await mover.move(MoveRequest(
+                op=MoveOp.RESTORE,
+                source_path=current_path,
+                destination_path=original_path
+            ))
+
+            if result.status == STATUS_NOT_FOUND:
+                _LOGGER.warning("File not found at %s, skipping restore", current_path)
+                return {**base_result, "status": "not_found"}
+
+            if result.status == STATUS_DESTINATION_EXISTS:
+                _LOGGER.warning("Destination %s already exists, skipping restore", original_path)
+                return {**base_result, "status": "destination_exists"}
+
+            if result.status != STATUS_COMPLETED:
+                raise RuntimeError(result.error or "restore failed")
+
+            await cache_manager.mark_move_restored(move_id)
+            await reinstate_indexed_file(
+                cache_manager, scanner, original_path, move.get("snapshot_json"),
+                media_root=instance["config"].get(CONF_BASE_FOLDER),
+            )
+            _LOGGER.info("Restored file: %s -> %s", current_path, original_path)
+            return {**base_result, "status": "restored"}
+
+        except Exception as e:
+            _LOGGER.error("Error restoring %s: %s", current_path, e)
+            return {**base_result, "status": "error", "error": str(e)}
+
+    async def _run_restore_batch(instance: dict, pending_moves: list, clear_failed: bool) -> dict:
+        cache_manager = instance["cache_manager"]
+        restored_count = 0
+        failed_count = 0
+        queued_count = 0
+        cancelled_count = 0
+        results = []
+
+        for move in pending_moves:
+            result = await _restore_move_entry(instance, move)
+            results.append(result)
+            status = result["status"]
+            if status == "restored":
+                restored_count += 1
+            elif status == "queued":
+                queued_count += 1
+            elif status == "cancelled":
+                cancelled_count += 1
+            else:
+                failed_count += 1
+                if (
+                    clear_failed
+                    and status in ("not_found", "destination_exists", "error")
+                    and result.get("error") != "cancel_failed"
+                ):
+                    # Conditional update: never mark an in-flight request restored
+                    if await cache_manager.clear_failed_restore(move["id"]):
+                        _LOGGER.info("Cleared failed restore record for %s", move["new_path"])
+
+        return {
+            "total_pending": len(pending_moves),
+            "restored": restored_count,
+            "failed": failed_count,
+            "queued": queued_count,
+            "cancelled": cancelled_count,
+            "results": results,
+        }
+
+    async def handle_restore_edited_files(call):
+        """Handle restore_edited_files service call."""
+        instance = _get_instance_data(hass, call)
+        cache_manager = instance["cache_manager"]
+        mover = instance["mover"]
         
         folder_filter = call.data.get("folder_filter", "_Edit")
         specific_file = call.data.get("file_path")
@@ -1793,90 +2141,12 @@ def _register_services(hass: HomeAssistant):
             if specific_file:
                 # Filter to specific file
                 pending_moves = [m for m in pending_moves if m["new_path"] == specific_file]
-            
-            restored_count = 0
-            failed_count = 0
-            results = []
-            
-            for move in pending_moves:
-                move_id = move["id"]
-                original_path = move["original_path"]
-                current_path = move["new_path"]
-                
-                try:
-                    # Check if file still exists at new location
-                    if not await hass.async_add_executor_job(os.path.exists, current_path):
-                        _LOGGER.warning("File not found at %s, skipping restore", current_path)
-                        if clear_failed:
-                            await cache_manager.mark_move_restored(move_id)
-                            _LOGGER.info("Cleared failed restore record for %s", current_path)
-                        results.append({
-                            "original_path": original_path,
-                            "current_path": current_path,
-                            "status": "not_found"
-                        })
-                        failed_count += 1
-                        continue
-                    
-                    # Create destination directory if needed
-                    dest_dir = Path(original_path).parent
-                    if not await hass.async_add_executor_job(dest_dir.exists):
-                        await hass.async_add_executor_job(lambda: dest_dir.mkdir(parents=True, exist_ok=True))
-                    
-                    # Check if destination already exists
-                    if await hass.async_add_executor_job(os.path.exists, original_path):
-                        _LOGGER.warning("Destination %s already exists, skipping restore", original_path)
-                        if clear_failed:
-                            await cache_manager.mark_move_restored(move_id)
-                            _LOGGER.info("Cleared failed restore record for %s", current_path)
-                        results.append({
-                            "original_path": original_path,
-                            "current_path": current_path,
-                            "status": "destination_exists"
-                        })
-                        failed_count += 1
-                        continue
-                    
-                    # Move file back to original location
-                    await hass.async_add_executor_job(
-                        shutil.move,
-                        current_path,
-                        original_path
-                    )
-                    
-                    # Mark as restored in database
-                    await cache_manager.mark_move_restored(move_id)
-                    
-                    # Trigger rescan of the file
-                    await scanner.scan_file(original_path)
-                    
-                    _LOGGER.info("Restored file: %s -> %s", current_path, original_path)
-                    results.append({
-                        "original_path": original_path,
-                        "current_path": current_path,
-                        "status": "restored"
-                    })
-                    restored_count += 1
-                    
-                except Exception as e:
-                    _LOGGER.error("Error restoring %s: %s", current_path, e)
-                    if clear_failed:
-                        await cache_manager.mark_move_restored(move_id)
-                        _LOGGER.info("Cleared failed restore record for %s", current_path)
-                    results.append({
-                        "original_path": original_path,
-                        "current_path": current_path,
-                        "status": "error",
-                        "error": str(e)
-                    })
-                    failed_count += 1
-            
-            return {
-                "total_pending": len(pending_moves),
-                "restored": restored_count,
-                "failed": failed_count,
-                "results": results
-            }
+
+            response = await _run_restore_batch(instance, pending_moves, clear_failed)
+            if not mover.deferred:
+                response.pop("queued", None)
+                response.pop("cancelled", None)
+            return response
             
         except Exception as e:
             _LOGGER.error("Error in restore_edited_files service: %s", e)
@@ -1891,12 +2161,9 @@ def _register_services(hass: HomeAssistant):
         Restores files that were moved to the _Junk folder by delete_media back
         to their original filesystem locations, using the move_history table.
         """
-        import shutil
-        import os
-
         instance = _get_instance_data(hass, call)
         cache_manager = instance["cache_manager"]
-        scanner = instance["scanner"]
+        mover = instance["mover"]
 
         specific_file = call.data.get("file_path")
         clear_failed = call.data.get("clear_failed", False)
@@ -1909,77 +2176,11 @@ def _register_services(hass: HomeAssistant):
             if specific_file:
                 pending_moves = [m for m in pending_moves if m["new_path"] == specific_file]
 
-            restored_count = 0
-            failed_count = 0
-            results = []
-
-            for move in pending_moves:
-                move_id = move["id"]
-                original_path = move["original_path"]
-                current_path = move["new_path"]
-
-                try:
-                    if not await hass.async_add_executor_job(os.path.exists, current_path):
-                        _LOGGER.warning("File not found at %s, skipping restore", current_path)
-                        if clear_failed:
-                            await cache_manager.mark_move_restored(move_id)
-                            _LOGGER.info("Cleared failed restore record for %s", current_path)
-                        results.append({
-                            "original_path": original_path,
-                            "current_path": current_path,
-                            "status": "not_found",
-                        })
-                        failed_count += 1
-                        continue
-
-                    dest_dir = Path(original_path).parent
-                    if not await hass.async_add_executor_job(dest_dir.exists):
-                        await hass.async_add_executor_job(lambda: dest_dir.mkdir(parents=True, exist_ok=True))
-
-                    if await hass.async_add_executor_job(os.path.exists, original_path):
-                        _LOGGER.warning("Destination %s already exists, skipping restore", original_path)
-                        if clear_failed:
-                            await cache_manager.mark_move_restored(move_id)
-                            _LOGGER.info("Cleared failed restore record for %s", current_path)
-                        results.append({
-                            "original_path": original_path,
-                            "current_path": current_path,
-                            "status": "destination_exists",
-                        })
-                        failed_count += 1
-                        continue
-
-                    await hass.async_add_executor_job(shutil.move, current_path, original_path)
-                    await cache_manager.mark_move_restored(move_id)
-                    await scanner.scan_file(original_path)
-
-                    _LOGGER.info("Restored deleted file: %s -> %s", current_path, original_path)
-                    results.append({
-                        "original_path": original_path,
-                        "current_path": current_path,
-                        "status": "restored",
-                    })
-                    restored_count += 1
-
-                except Exception as e:
-                    _LOGGER.error("Error restoring %s: %s", current_path, e)
-                    if clear_failed:
-                        await cache_manager.mark_move_restored(move_id)
-                        _LOGGER.info("Cleared failed restore record for %s", current_path)
-                    results.append({
-                        "original_path": original_path,
-                        "current_path": current_path,
-                        "status": "error",
-                        "error": str(e),
-                    })
-                    failed_count += 1
-
-            return {
-                "total_pending": len(pending_moves),
-                "restored": restored_count,
-                "failed": failed_count,
-                "results": results,
-            }
+            response = await _run_restore_batch(instance, pending_moves, clear_failed)
+            if not mover.deferred:
+                response.pop("queued", None)
+                response.pop("cancelled", None)
+            return response
 
         except Exception as e:
             _LOGGER.error("Error in restore_deleted_files service: %s", e)
@@ -2097,8 +2298,6 @@ def _register_services(hass: HomeAssistant):
         With dry_run=True (default) returns the groups without touching anything.
         With dry_run=False and auto_delete=True, moves all non-keepers to _Junk.
         """
-        import shutil
-
         instance = _get_instance_data(hass, call)
         cache_manager = instance["cache_manager"]
         config = instance["config"]
@@ -2148,13 +2347,11 @@ def _register_services(hass: HomeAssistant):
             )
             total_duplicate_size_gb = round(total_duplicate_bytes / (1024 ** 3), 2)
             deleted = 0
+            queued_deletes = 0
             delete_errors = 0
+            queued_request_ids: list[str] = []
 
             if not dry_run and auto_delete and sets:
-                base_folder = config.get(CONF_BASE_FOLDER, "/media")
-                junk_folder = Path(base_folder) / "_Junk"
-                await hass.async_add_executor_job(lambda: junk_folder.mkdir(parents=True, exist_ok=True))
-
                 for grp in sets:
                     # Safety check: verify the keeper actually exists on disk before
                     # moving its duplicates. If the keeper is missing, skip this group
@@ -2183,24 +2380,31 @@ def _register_services(hass: HomeAssistant):
                     for dup in grp["duplicates"]:
                         dup_path = dup["path"]
                         try:
-                            file_name = Path(dup_path).name
-                            dest_path = junk_folder / file_name
-                            counter = 1
-                            while await hass.async_add_executor_job(dest_path.exists):
-                                stem = Path(dup_path).stem
-                                suffix = Path(dup_path).suffix
-                                dest_path = junk_folder / f"{stem}_{counter}{suffix}"
-                                counter += 1
-
-                            await hass.async_add_executor_job(shutil.move, dup_path, str(dest_path))
-                            await cache_manager.record_file_move(
-                                original_path=dup_path,
-                                new_path=str(dest_path),
-                                reason="junk"
-                            )
-                            await cache_manager.delete_file(dup_path)
-                            deleted += 1
-                            _LOGGER.debug("Moved duplicate to junk: %s -> %s", dup_path, dest_path)
+                            # Same path as delete_media: honours the configured
+                            # mover, so duplicates queue for the NAS helper when
+                            # the media share is read-only (spool mode).
+                            outcome = await _move_to_quarantine(instance, MoveOp.JUNK, dup_path)
+                            if outcome["status"] == "success":
+                                deleted += 1
+                                _LOGGER.debug(
+                                    "Moved duplicate to junk: %s -> %s",
+                                    dup_path, outcome.get("dest_path"),
+                                )
+                            elif outcome["status"] == "queued":
+                                # Not moved yet: the NAS helper has not run.
+                                queued_deletes += 1
+                                if outcome.get("request_id"):
+                                    queued_request_ids.append(outcome["request_id"])
+                                _LOGGER.debug(
+                                    "Queued duplicate for junk: %s -> %s",
+                                    dup_path, outcome.get("dest_path"),
+                                )
+                            else:
+                                _LOGGER.error(
+                                    "Failed to delete duplicate %s: %s",
+                                    dup_path, outcome.get("error"),
+                                )
+                                delete_errors += 1
                         except Exception as del_err:
                             _LOGGER.error("Failed to delete duplicate %s: %s", dup_path, del_err)
                             delete_errors += 1
@@ -2212,6 +2416,8 @@ def _register_services(hass: HomeAssistant):
                 "total_duplicates": total_duplicates,
                 "total_duplicate_size_gb": total_duplicate_size_gb,
                 "deleted": deleted,
+                "queued": queued_deletes,
+                "queued_request_ids": queued_request_ids,
                 "delete_errors": delete_errors,
                 "folder_pairs": folder_pairs,
                 "groups": sets,
@@ -3462,6 +3668,11 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     watcher = hass.data[DOMAIN][entry.entry_id].get("watcher")
     if watcher:
         watcher.stop_watching()
+
+    # Stop spool reconciler if running
+    reconciler = hass.data[DOMAIN][entry.entry_id].get("reconciler")
+    if reconciler:
+        await reconciler.async_stop()
 
     # Stop any active cast sessions
     cast_session_manager = hass.data[DOMAIN][entry.entry_id].get("cast_session_manager")

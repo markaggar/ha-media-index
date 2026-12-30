@@ -65,6 +65,11 @@ CONF_BURST_INDEX_AFTER_SCAN: Final = "burst_index_after_scan"
 CONF_AUTO_CLEANUP: Final = "auto_cleanup"
 CONF_CLEANUP_SCHEDULE: Final = "cleanup_schedule"
 CONF_CLEANUP_TIME: Final = "cleanup_time"
+CONF_MOVE_MODE: Final = "move_mode"
+CONF_SPOOL_FOLDER: Final = "spool_folder"
+CONF_SPOOL_POLL_INTERVAL: Final = "spool_poll_interval"
+CONF_SPOOL_MAX_PENDING: Final = "spool_max_pending"
+CONF_SPOOL_PENDING_TIMEOUT_HOURS: Final = "spool_pending_timeout_hours"
 
 # Defaults
 DEFAULT_BASE_FOLDER: Final = "/media"
@@ -89,6 +94,15 @@ DEFAULT_BURST_INDEX_AFTER_SCAN: Final = False
 DEFAULT_AUTO_CLEANUP: Final = True
 DEFAULT_CLEANUP_SCHEDULE: Final = "weekly"
 DEFAULT_CLEANUP_TIME: Final = "02:00"
+
+# File move / spool settings
+MOVE_MODE_DIRECT: Final = "direct"
+MOVE_MODE_SPOOL: Final = "spool"
+MOVE_MODES: Final = [MOVE_MODE_DIRECT, MOVE_MODE_SPOOL]
+DEFAULT_MOVE_MODE: Final = MOVE_MODE_DIRECT
+DEFAULT_SPOOL_POLL_INTERVAL: Final = 5
+DEFAULT_SPOOL_MAX_PENDING: Final = 200
+DEFAULT_SPOOL_PENDING_TIMEOUT_HOURS: Final = 24
 
 # Installation timeouts and delays
 INSTALL_TIMEOUT_APK: Final = 30  # Reduced from 60 to fail faster when internet is down

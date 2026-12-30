@@ -77,6 +77,7 @@ The slideshow and mirror services work with **any HA `media_player` entity** (Ch
 - **Delete media** - moves files to `_Junk` folder
 - **Mark for editing** - moves files to `_Edit` folder
 - **Database cleanup** - automatically removes deleted files from index
+- **Read-only media shares (spool mode)** - keep Home Assistant's access to the media share read-only; delete, edit and restore moves are queued in a spool folder and executed on the NAS by a helper script ([details](#spool-mode-read-only-media-shares))
 
 ## Using with Media Cards
 
@@ -109,7 +110,7 @@ A ready-to-use HA automation blueprint (`blueprints/automation/auto_cast_slidesh
 
 ## NAS Utilities
 
-The `NAS_utils/` folder contains standalone Bash scripts for Synology NAS (or any Linux host with Docker and exiftool) to prepare your media library before or alongside indexing.
+The `NAS_utils/` folder contains standalone scripts for Synology NAS (or any Linux host with Docker and exiftool) to prepare your media library before or alongside indexing, plus the helper that executes queued moves for [Spool Mode](#spool-mode-read-only-media-shares).
 
 ### `fix_videos.sh`
 
@@ -126,6 +127,14 @@ Backfills GPS coordinates into photos and videos that lack them by matching time
 - Supports auto mode, explicit donor folders, DSLR recursive backfills, and merged multi-phone donor caches
 - Writes GPS to EXIF (JPG) and QuickTime user-data atoms (MP4/MOV)
 - See [`NAS_utils/GPS_TAG.md`](NAS_utils/GPS_TAG.md) for full documentation
+
+### `media_index_move_agent.py`
+
+NAS-side helper for **Spool Mode** (read-only media shares). It watches one shared spool folder per NAS, validates queued requests from one or more Media Index instances, performs the actual `_Junk` / `_Edit` / restore moves (and in-place JPEG rating writes for favourites when ExifTool is installed) under a NAS account, and writes results back for Home Assistant to reconcile.
+- Python 3.8+ standard library only; one helper serves every Media Index instance sharing the spool
+- Strict request validation (relative paths, symlinks, extensions, mapped media roots); only ever moves files between their original location and `_Junk`/`_Edit`, or sets a rating tag on a JPEG
+- Runs from the NAS task scheduler (`--once` on a schedule, or boot-up `--loop --sleep 5`)
+- See [`NAS_utils/MEDIA_INDEX_MOVE_AGENT.md`](NAS_utils/MEDIA_INDEX_MOVE_AGENT.md) for permissions, configuration, scheduler setup and troubleshooting
 
 ## Installation
 
@@ -268,6 +277,30 @@ When files or folders are deleted directly on disk (outside of Home Assistant), 
 
 You can also run cleanup on demand at any time using the `media_index.cleanup_database` service.
 
+### Spool Mode (Read-Only Media Shares)
+
+By default (`move_mode: direct`) Media Index moves files itself with `shutil.move`, which requires Home Assistant to have write/move/delete access to the media share. **Spool Mode** lets you give Home Assistant **read-only** access to the media share and a small read/write **spool folder** instead; a helper script on the NAS performs the moves under NAS-side credentials. This limits what a compromised Home Assistant instance can do to your photo library.
+
+**How it works**
+1. `delete_media` / `mark_for_edit` / `restore_*` still update the database immediately, but instead of moving the file, Media Index writes a small JSON request into the spool folder and returns `status: queued` (with a `request_id`).
+2. The NAS helper (`NAS_utils/media_index_move_agent.py`) picks up the request, validates it, moves the file (into `_Junk`, into `_Edit`, or back to its original path) and writes a result file.
+3. Media Index reconciles the result: the move is recorded as `completed` / `failed`, restores are rescanned, and failures or timeouts bring the file back into the index.
+4. `mark_favorite` updates the database immediately and, when the helper advertises rating support (ExifTool installed on the NAS), also queues an in-place JPEG rating write so the favourite is stored in the file itself. The service response reports `exif_update` (`queued`, `unsupported`, `unavailable`, `failed`); without ExifTool the favourite is database-only, as it already is for non-JPEG files in direct mode.
+
+**Configuration** — in **Settings → Devices & Services → Media Index → Configure**:
+- **File move mode** (`move_mode`): `direct` (default) or `spool`
+- **Spool folder** (`spool_folder`): filesystem path Home Assistant can write to, outside the media folder (e.g. `/share/MediaIndexSpooler`). One spool share per NAS can serve multiple Media Index instances: each instance automatically uses its own subfolder (e.g. `PhotoLibrary_01KRSCB3J8A7ZP5GNEPRF3JJJK`) for inbox, cancel markers and results.
+- **Spool poll interval** (`spool_poll_interval`, default 5 s), **Maximum queued move requests** (`spool_max_pending`, default 200), **Pending move timeout** (`spool_pending_timeout_hours`, default 24 h)
+
+The helper is a separate install on the NAS and needs an `instances` map: one entry per Media Index instance, keyed by the `spool_instance` shown on its sensor, giving the instance's HA base folder (`media_path`) and the same folder as the NAS sees it. Start the helper at least once **before** configuring spool mode: the spool folder must already contain the helper's heartbeat (`_state/heartbeat.json`), which also proves the NAS share is mounted — an unmounted share's empty mountpoint is refused rather than silently queueing requests locally. See [`NAS_utils/MEDIA_INDEX_MOVE_AGENT.md`](NAS_utils/MEDIA_INDEX_MOVE_AGENT.md) for the full setup (permissions, config, Synology Task Scheduler). The spool instance folder is not authenticated: anything that can write to the same spool folder can submit requests as any instance, so don't share one spool folder between instances you trust differently (e.g. production and a dev/test copy); give each its own spool folder and helper config.
+
+**Notes**
+- Direct mode is unchanged for existing users. If direct mode hits a read-only share, the service returns an error with a hint to configure spool mode — it does not silently fall back.
+- In spool mode, moves complete asynchronously (latency depends on how often the helper runs). Files with a pending move are excluded from scans and watcher events until the result is reconciled.
+- In spool mode `delete_media`/`mark_for_edit` return `status: "queued"`, restore services add `queued`/`cancelled` counts and per-item statuses, `find_duplicate_files` reports queued duplicates in `queued` (not `deleted`), and `mark_favorite` keeps `status: "success"` with `exif_update` describing the queued file write — see [SERVICES.md](docs/SERVICES.md#spool-mode-read-only-media-shares).
+- Changing the move mode or spool folder is refused while moves/restores are still queued or in flight. Locally cancelled and timed-out requests do not block the change (wait for `spool_pending_timeout_hours` if the helper has been decommissioned).
+- The spool-mode sensor attributes (`spool_folder`, `spool_instance`, `pending_moves`, `failed_moves`, `helper_last_seen`, `helper_stale`) make helper health and queue state easy to monitor.
+
 ### Reconfiguration
 
 After setup, you can reconfigure options via:
@@ -321,6 +354,13 @@ The integration creates one sensor per configured entry. Most people never look 
 | `geocode_attribution` | Required OpenStreetMap attribution text |
 | `cast_active` | `true` if any cast slideshow session is currently running |
 | `cast_targets` | List of `media_player` entity IDs with active cast sessions |
+| `move_mode` | File move mode for this instance: `direct` or `spool` |
+| `spool_folder` | Configured shared spool root (spool mode only) |
+| `spool_instance` | This instance's subfolder under the spool root (spool mode only) |
+| `pending_moves` | Queued move requests not yet completed by the NAS helper (spool mode only) |
+| `failed_moves` | Failed move requests not yet restored (spool mode only) |
+| `helper_last_seen` | ISO timestamp of the last NAS helper heartbeat (spool mode only) |
+| `helper_stale` | `true` if the helper has not written a heartbeat for 5 minutes (spool mode only) |
 
 The `cast_active` and `cast_targets` attributes update immediately (no polling) when a session starts or stops, making them suitable for automation triggers — for example, dimming lights when a slideshow starts.
 

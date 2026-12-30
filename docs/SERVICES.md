@@ -16,6 +16,32 @@ target:
 - `entity_id: sensor.media_index_photos_total_files` - Target specific instance
 - Omit target - Operates on all configured instances
 
+## Spool Mode (Read-Only Media Shares)
+
+When a Media Index instance is configured with `move_mode: spool`, file operations (`delete_media`, `mark_for_edit`, `restore_edited_files`, `restore_deleted_files`) do not move files inside Home Assistant. Instead they queue a request in the configured spool folder, and a helper on the NAS (`NAS_utils/media_index_move_agent.py`) performs the move and writes a result that Media Index reconciles. This lets Home Assistant keep **read-only** access to the media share.
+
+**Service responses in spool mode**
+
+| Service | Direct mode | Spool mode |
+|---|---|---|
+| `delete_media` | `{file_path, junk_path, status: "success"}` | `{file_path, junk_path, status: "queued", request_id}` |
+| `mark_for_edit` | `{file_path, edit_path, status: "success"}` | `{file_path, edit_path, status: "queued", request_id}` |
+| `restore_edited_files` / `restore_deleted_files` | `{total_pending, restored, failed, results[]}` | same fields plus `queued` and `cancelled` counts; per-item `results[].status` is `"queued"` or `"cancelled"` (plus `"not_found"` etc.) |
+| `mark_favorite` | `{file_path, is_favorite, exif_updated, status: "success"}` | `{file_path, is_favorite, exif_updated: false, exif_update: "queued" \| "unsupported" \| "unavailable" \| "failed", status: "success", request_id?, error?}` |
+
+- `status: "queued"` means the database has been updated and the request is waiting for the NAS helper; completion is asynchronous. Follow the index sensor attributes `pending_moves`, `failed_moves`, `helper_last_seen` and `helper_stale` to monitor progress.
+- If a restore is requested while the original move is still pending, the pending request is cancelled via a cancel marker and the file never leaves its original location; if the helper had already processed it, an inverse restore is queued automatically.
+- Only one move request per file is queued at a time: a second `delete_media` / `mark_for_edit` for a file whose move is still waiting for the helper returns `status: "error"` ("A move for this file is already queued").
+- The NAS helper only restores a quarantined file to the location it was quarantined from; a restore request targeting any other path is rejected (`restore_target_mismatch`), as is any restore when the helper's origin ledger cannot be read (`restore_origin_unreadable`).
+- A failed move whose file was put back into the index is acknowledged automatically and stops counting in `failed_moves`; a late helper completion puts it back under restore services.
+- Errors (invalid path, unwritable spool, queue full, read-only share in direct mode) still return `{status: "error", error: "..."}`.
+- Direct mode responses are unchanged.
+- `mark_favorite` keeps `status: "success"` in spool mode because the database rating (what the card and index queries read) is applied immediately. The file write is queued for the NAS helper and reported separately: `exif_update: "queued"` (request sent, `request_id` included), `"unsupported"` (file type cannot carry a rating — JPEG only, as in direct mode), `"unavailable"` (the helper's heartbeat does not advertise `rate`, i.e. ExifTool is not installed on the NAS) or `"failed"` (`error` set). The helper sets the EXIF and XMP rating in place with ExifTool and Media Index rescans the file when it reconciles the result; no helper action is needed when `exif_update` is not `"queued"`.
+
+**Setup:** in **Settings → Devices & Services → Media Index → Configure**, set **File move mode** to `spool` and **Spool folder** to a writable path outside the media folder. Multiple instances can share one spool folder on the same NAS; each instance uses its own auto-created subfolder. The folder must already contain the helper's heartbeat (`_state/heartbeat.json`), which also proves the share is mounted — start the NAS helper at least once before configuring (or reloading) Media Index. Map each instance in the helper's `instances` config — keyed by the sensor's `spool_instance` value, with the instance's `base_folder` (`media_path`) and the same folder as the NAS sees it — see [`NAS_utils/MEDIA_INDEX_MOVE_AGENT.md`](../NAS_utils/MEDIA_INDEX_MOVE_AGENT.md). The spool instance folder is not authenticated: anything that can write to the same spool folder can submit requests as any instance, so do not share a spool folder between instances you trust differently (e.g. production and a test instance) — give each its own spool folder and helper config.
+
+**Changing the move mode or spool folder** is refused while moves or restore requests are still active (queued or in flight). Locally cancelled requests and requests that timed out do not block the change; if the helper has been decommissioned, wait for the pending timeout (`spool_pending_timeout_hours`) so timed-out requests stop blocking, then change the setting.
+
 ## User Services
 
 ### `media_index.restore_edited_files`
@@ -49,6 +75,8 @@ data:
 ```
 
 **Recommendation:** Run this service periodically (weekly/monthly) as part of your media management workflow.
+
+**Spool mode:** In spool mode the restore is queued and the response includes `queued`/`cancelled` counts with per-item status — see [Spool Mode (Read-Only Media Shares)](#spool-mode-read-only-media-shares).
 
 ### `media_index.check_file_exists`
 
@@ -462,7 +490,9 @@ Burst indexing is run automatically at the start of every call so duplicate dete
 - `duplicate_sets`: Number of distinct duplicate groups found
 - `total_duplicates`: Total non-keeper files identified
 - `total_duplicate_size_gb`: Estimated reclaimable disk space in GB (sum of `file_size × duplicate_count` per group)
-- `deleted`: Files moved to `_Junk` (0 when `dry_run: true`)
+- `deleted`: Files moved to `_Junk` by this call (0 when `dry_run: true`, and 0 in spool mode where the NAS helper performs the moves later)
+- `queued`: Files whose move to `_Junk` was queued for the NAS helper (spool mode only; 0 in direct mode)
+- `queued_request_ids`: Request ids of the queued moves (spool mode only)
 - `delete_errors`: Files that could not be moved
 - `folder_pairs`: High-level summary per folder pair — each entry has `keeper_folder`, `duplicate_folder`, `duplicate_sets`, `total_duplicates`
 - `groups`: Full list of duplicate sets — each has `keeper` and `duplicates` entries with `path`, `folder`, `file_id`, `is_favorited`, `modified_time`
@@ -507,6 +537,8 @@ Mark a file as favorite (writes to database and EXIF).
 
 **Note:** Provide either `file_path` OR `media_source_uri`
 
+**Spool mode:** returns `status: "success"` with `exif_update: "queued"` (plus `request_id`) when the rating write was queued for the NAS helper, or `"unsupported"`/`"unavailable"`/`"failed"` otherwise — see [Spool Mode (Read-Only Media Shares)](#spool-mode-read-only-media-shares).
+
 **Examples:**
 ```yaml
 # Using filesystem path
@@ -545,6 +577,8 @@ data:
   media_source_uri: media-source://media_source/media/Photo/PhotoLibrary/blurry.jpg
 ```
 
+**Spool mode:** returns `status: "queued"` with a `request_id`; the move is performed by the NAS helper — see [Spool Mode (Read-Only Media Shares)](#spool-mode-read-only-media-shares).
+
 ### `media_index.mark_for_edit`
 
 Mark a file for editing (moves to `_Edit` folder).
@@ -567,6 +601,8 @@ service: media_index.mark_for_edit
 data:
   media_source_uri: media-source://media_source/media/Photo/PhotoLibrary/needs_crop.jpg
 ```
+
+**Spool mode:** returns `status: "queued"` with a `request_id`; the move is performed by the NAS helper — see [Spool Mode (Read-Only Media Shares)](#spool-mode-read-only-media-shares).
 
 ## Maintenance Services
 

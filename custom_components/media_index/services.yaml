@@ -361,7 +361,7 @@ scan_folder:
 
 mark_favorite:
   name: Mark File as Favorite
-  description: Mark a file as favorite (updates EXIF and database)
+  description: Mark a file as favorite (updates EXIF and database). In spool mode the database is updated immediately and the JPEG rating write is queued for the NAS helper when it advertises 'rate' support (ExifTool); the response reports exif_update as queued, unsupported, unavailable or failed.
   target:
     entity:
       integration: media_index
@@ -390,7 +390,7 @@ mark_favorite:
 
 delete_media:
   name: Delete Media File
-  description: Move a media file to the junk folder (soft delete)
+  description: Move a media file to the junk folder (soft delete). Response status is "success" in direct move mode, or "queued" (with request_id) in spool mode when the move is delegated to a NAS-side helper.
   target:
     entity:
       integration: media_index
@@ -413,7 +413,7 @@ delete_media:
 
 mark_for_edit:
   name: Mark File for Editing
-  description: Move a media file to the edit folder for processing
+  description: Move a media file to the edit folder for processing. Response status is "success" in direct move mode, or "queued" (with request_id) in spool mode when the move is delegated to a NAS-side helper.
   target:
     entity:
       integration: media_index
@@ -436,7 +436,7 @@ mark_for_edit:
 
 restore_edited_files:
   name: Restore Edited Files
-  description: Restore files from the edit folder back to their original locations
+  description: Restore files from the edit folder back to their original locations. In spool mode, restore requests are queued and the response includes queued/cancelled counts with per-item status "queued".
   target:
     entity:
       integration: media_index
@@ -464,7 +464,7 @@ restore_edited_files:
 
 restore_deleted_files:
   name: Restore Deleted Files
-  description: Restore files from the junk folder back to their original locations
+  description: Restore files from the junk folder back to their original locations. In spool mode, restore requests are queued and the response includes queued/cancelled counts with per-item status "queued".
   target:
     entity:
       integration: media_index
